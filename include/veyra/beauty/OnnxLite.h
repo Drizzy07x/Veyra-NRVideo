@@ -33,6 +33,7 @@ struct OnnxNode {
     std::map<std::string, std::vector<int64_t>> ints;   // INT and INTS attributes
     std::map<std::string, std::vector<float>> floats;   // FLOAT and FLOATS attributes
     std::map<std::string, std::string> strings;
+    std::map<std::string, OnnxTensor> tensors;          // TENSOR attributes (Constant value)
     int64_t intOr(const std::string& key, int64_t fallback) const {
         const auto it = ints.find(key);
         return it == ints.end() || it->second.empty() ? fallback : it->second.front();

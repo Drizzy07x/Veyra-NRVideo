@@ -69,7 +69,11 @@ set(VEYRA_SPIRV_OUTPUTS "")
 # veyra_add_spirv_shader(<source> [OUTPUT <name>] [DEFINES A=1 B ...])
 # Variants mirror the Windows veyra_add_compute_shader_variant() calls.
 function(veyra_add_spirv_shader shader_name)
-  cmake_parse_arguments(ARG "" "OUTPUT" "DEFINES" ${ARGN})
+  cmake_parse_arguments(ARG "" "OUTPUT;PROFILE" "DEFINES;FLAGS" ${ARGN})
+  set(profile cs_6_0)
+  if(ARG_PROFILE)
+    set(profile "${ARG_PROFILE}")
+  endif()
   set(out_name "${shader_name}")
   if(ARG_OUTPUT)
     set(out_name "${ARG_OUTPUT}")
@@ -87,7 +91,7 @@ function(veyra_add_spirv_shader shader_name)
   add_custom_command(
     OUTPUT "${output}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${VEYRA_SPIRV_DIR}"
-    COMMAND "${VEYRA_DXC}" -spirv -fspv-target-env=vulkan1.3 -fspv-use-unknown-image-format -T cs_6_0 -E main
+    COMMAND "${VEYRA_DXC}" -spirv -fspv-target-env=vulkan1.3 -fspv-use-unknown-image-format -T ${profile} -E main ${ARG_FLAGS}
             -fvk-b-shift 0 0 -fvk-t-shift 16 0 -fvk-s-shift 48 0 -fvk-u-shift 64 0
             ${config_flags} ${defines} -I "${VEYRA_SHADER_SOURCE_DIR}"
             -Fo "${output}" "${source}"
@@ -126,6 +130,21 @@ endforeach()
 foreach(stage Track Roi Stats Blur Apply)
   veyra_add_spirv_shader(Beauty${stage})
 endforeach()
+# Frame generation: the RIFE network kernels (fp16 storage) and the Windows
+# pack/unpack/shot-change passes.
+set(VEYRA_RIFE_FLAGS PROFILE cs_6_2 FLAGS -enable-16bit-types)
+veyra_add_spirv_shader(RifeNetConv ${VEYRA_RIFE_FLAGS})
+veyra_add_spirv_shader(RifeNetConv OUTPUT RifeNetConvOct4 DEFINES RIFE_OCT=4 ${VEYRA_RIFE_FLAGS})
+veyra_add_spirv_shader(RifeNetConv OUTPUT RifeNetConvSplit4 DEFINES RIFE_PIXELS=64 RIFE_SPLIT=4 ${VEYRA_RIFE_FLAGS})
+veyra_add_spirv_shader(RifeNetConv OUTPUT RifeNetConvSplit16 DEFINES RIFE_PIXELS=16 RIFE_SPLIT=16 ${VEYRA_RIFE_FLAGS})
+veyra_add_spirv_shader(RifeNetDeconv2x ${VEYRA_RIFE_FLAGS})
+veyra_add_spirv_shader(RifeNetDeconv2x OUTPUT RifeNetDeconv2xOct4 DEFINES RIFE_OCT=4 ${VEYRA_RIFE_FLAGS})
+foreach(shader IN ITEMS RifeNetEltwise RifeNetResize RifeNetGridSample)
+  veyra_add_spirv_shader(${shader} ${VEYRA_RIFE_FLAGS})
+endforeach()
+foreach(shader IN ITEMS RifePack RifeUnpack RifeShotChange)
+  veyra_add_spirv_shader(${shader})
+endforeach()
 add_custom_target(veyra_linux_shaders ALL DEPENDS ${VEYRA_SPIRV_OUTPUTS})
 
 # ---------------------------------------------------------------------------
@@ -150,6 +169,9 @@ add_library(veyra_linux_core STATIC
   beauty/YuNetVk.cpp
   beauty/FaceMeshVk.cpp
   beauty/FaceTrackerVk.cpp
+  fg/OnnxEval.cpp
+  fg/RifePlan.cpp
+  fg/RifeVk.cpp
   "${PROJECT_SOURCE_DIR}/src/beauty/OnnxLite.cpp"
   "${PROJECT_SOURCE_DIR}/src/beauty/TfliteLite.cpp"
   # Shared with Windows (portable C++).
@@ -186,6 +208,7 @@ add_executable(veyra_linux
   app/SettingsStore.cpp
   app/EffectSelfTest.cpp
   app/BeautySelfTest.cpp
+  app/FgSelfTest.cpp
   app/UiBridge.cpp
   app/UiBridge.h
 )
@@ -197,6 +220,12 @@ target_compile_options(veyra_linux PRIVATE -Wall -Wextra -Wno-missing-field-init
 # Build tree: shaders resolve next to the binary dir; install tree: share/veyra.
 target_compile_definitions(veyra_linux PRIVATE
   VEYRA_BUILD_SHADER_DIR="${VEYRA_SPIRV_DIR}")
+
+# Development check of the frame-generation CPU reference against ONNX Runtime
+# (tools/rife_models/check_cpu_eval.py). Not installed.
+add_executable(veyra_fg_eval fg/EvalTool.cpp)
+target_link_libraries(veyra_fg_eval PRIVATE veyra_linux_core)
+target_compile_options(veyra_fg_eval PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
 include(GNUInstallDirs)
 install(TARGETS veyra_linux RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

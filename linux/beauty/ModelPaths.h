@@ -9,10 +9,12 @@
 //   deps/models/*                (development tree, where the build was configured)
 
 #include <filesystem>
+#include <vector>
 
 namespace veyra::lnx::beauty {
 
 std::filesystem::path locateFaceModel();     // face_detection_yunet_2023mar.onnx (or 2026may)
 std::filesystem::path locateFaceMeshModel(); // face_landmark.tflite
+std::vector<std::filesystem::path> modelFolders(); // the search order above
 
 } // namespace veyra::lnx::beauty

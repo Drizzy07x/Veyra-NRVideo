@@ -101,6 +101,8 @@ public:
     uint32_t queueFamily() const { return queueFamily_; }
     VkSemaphore timeline() const { return timeline_; }
     const AdapterInfo& adapter() const { return adapter_; }
+    // shaderFloat16 + storageBuffer16BitAccess enabled (fp16 storage buffers in shaders).
+    bool float16Storage() const { return float16Storage_; }
     uint32_t commandSlotCount() const { return uint32_t(slots_.size()); }
     // VK_KHR_push_descriptor: passes bind per dispatch without descriptor pools.
     PFN_vkCmdPushDescriptorSetKHR pushDescriptorSet = nullptr;
@@ -164,6 +166,7 @@ private:
     VkPhysicalDeviceMemoryProperties memoryProps_{};
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    bool float16Storage_ = false;
     uint32_t queueFamily_ = 0;
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     uint64_t nextValue_ = 0;

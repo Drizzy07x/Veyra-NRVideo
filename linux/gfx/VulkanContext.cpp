@@ -257,9 +257,11 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     }
 
     VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features s11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features s12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features s13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    supported.pNext = &s12;
+    supported.pNext = &s11;
+    s11.pNext = &s12;
     s12.pNext = &s13;
     vkGetPhysicalDeviceFeatures2(physical_, &supported);
     if (!s12.timelineSemaphore || !s13.synchronization2) {
@@ -272,10 +274,14 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     }
 
     VkPhysicalDeviceFeatures2 enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    enable.pNext = &e12;
+    enable.pNext = &e11;
+    e11.pNext = &e12;
     e12.pNext = &e13;
+    // 16-bit storage buffers: the frame-generation network keeps its activations in fp16.
+    e11.storageBuffer16BitAccess = s11.storageBuffer16BitAccess;
     enable.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     enable.features.shaderStorageImageReadWithoutFormat = supported.features.shaderStorageImageReadWithoutFormat;
     enable.features.shaderInt16 = supported.features.shaderInt16;
@@ -323,9 +329,10 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
         return false;
     }
     nextValue_ = 0;
-    log::info(kComponent, std::format("device created queueFamily={} presentation={} storageReadWithoutFormat={} float16={}",
+    float16Storage_ = e12.shaderFloat16 && e11.storageBuffer16BitAccess;
+    log::info(kComponent, std::format("device created queueFamily={} presentation={} storageReadWithoutFormat={} float16={} storage16={}",
         queueFamily_, desc.presentation ? 1 : 0, enable.features.shaderStorageImageReadWithoutFormat ? 1 : 0,
-        e12.shaderFloat16 ? 1 : 0));
+        e12.shaderFloat16 ? 1 : 0, e11.storageBuffer16BitAccess ? 1 : 0));
     return true;
 }
 

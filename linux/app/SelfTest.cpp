@@ -9,6 +9,7 @@
 
 #include "app/SelfTest.h"
 #include "app/BeautySelfTest.h"
+#include "app/FgSelfTest.h"
 #include "app/EffectSelfTest.h"
 
 #include "common/Log.h"
@@ -207,7 +208,8 @@ int runSelfTest(const std::string& shaderDir, bool validation)
         std::format("{} of {} cases passed on {}", std::size(cases) - failures, std::size(cases), ctx.adapter().name));
     const int effectFailures = runEffectSelfTests(ctx, shaderDir);
     const int beautyFailures = runBeautySelfTests(ctx, shaderDir);
-    return failures || effectFailures || beautyFailures ? 1 : 0;
+    const int fgFailures = runFgSelfTests(ctx, shaderDir, true);
+    return failures || effectFailures || beautyFailures || fgFailures ? 1 : 0;
 }
 
 int runBench(const std::string& shaderDir, const std::string& path, uint64_t maxFrames, bool validation)

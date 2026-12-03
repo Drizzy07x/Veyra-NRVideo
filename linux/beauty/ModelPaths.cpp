@@ -6,9 +6,8 @@
 #include <vector>
 
 namespace veyra::lnx::beauty {
-namespace {
 
-std::vector<std::filesystem::path> folders()
+std::vector<std::filesystem::path> modelFolders()
 {
     std::vector<std::filesystem::path> out;
     if (const char* v = std::getenv("VEYRA_MODEL_DIR"); v && *v) out.emplace_back(v);
@@ -25,10 +24,12 @@ std::vector<std::filesystem::path> folders()
     return out;
 }
 
+namespace {
+
 std::filesystem::path find(std::initializer_list<const char*> names)
 {
     std::error_code ec;
-    for (const auto& folder : folders())
+    for (const auto& folder : modelFolders())
         for (const char* name : names)
             if (std::filesystem::is_regular_file(folder / name, ec)) return folder / name;
     return {};
