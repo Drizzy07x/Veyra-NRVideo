@@ -756,14 +756,20 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
         // picture, so the delay must also cover its computation (spread over refreshes) and one
         // refresh of margin. The target moves slowly: every change shifts the clock.
         double target = 1.25 * arrivalInterval_;
-        if (fgActive() && fg_.asyncMode()) {
-            // Async: measured directly, how far behind its time each in-between picture was ready.
-            const double need = fg_.requiredDelaySeconds();
-            target = need > 0 ? need : 0.5 * arrivalInterval_ + 0.015 + fg_.refreshSeconds();
+        const double need = fgActive() ? fg_.requiredDelaySeconds() : 0.0;
+        if (need > 0) {
+            // How far behind its source time each in-between picture can be shown, tracked from
+            // the recent ones: the capture/display phase drifts slowly, so the delay follows it
+            // instead of always covering the worst phase with a whole refresh.
+            target = std::max(need, 0.5 * arrivalInterval_ + fg_.refreshSeconds());
+        } else if (fgActive() && fg_.asyncMode()) {
+            target = 0.5 * arrivalInterval_ + 0.015 + fg_.refreshSeconds();
         } else if (fgActive()) {
             const double wall = fg_.pictureWallMs() / 1000.0;
             if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + wall + fg_.refreshSeconds());
         }
+        // The 20 ms floor also covers the moment the capture/display phase wraps (the need drops
+        // by a refresh at once): measured lower floors gained nothing and dropped pictures there.
         target = std::clamp(target, 0.02, 0.1);
         liveDelay_ = liveDelay_ <= 0 ? target : liveDelay_ + 0.05 * (target - liveDelay_);
         next.ptsSeconds = arrival;

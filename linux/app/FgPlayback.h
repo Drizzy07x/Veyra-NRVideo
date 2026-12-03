@@ -84,8 +84,9 @@ public:
     // and addSource() recorded into was submitted (QQuickWindow::frameSwapped).
     void afterSubmit(double mediaNow);
     bool asyncMode() const { return async_; }
-    // Async: the display delay (behind the newest source) at which in-between pictures were
-    // ready in time, from the recent ones; 0 until measured.
+    // The display delay (live: behind each picture's source time) at which in-between pictures
+    // are ready in time, from the recent ones (predicted at admission and measured when ready,
+    // in whole refreshes); 0 until known.
     double requiredDelaySeconds() const;
 
     // Consumer: the newest picture due at `mediaNow` that is ready, written into an image
@@ -188,6 +189,7 @@ private:
     double lagMs_ = 0;                  // submission -> result seen, EWMA
     double needMean_ = 0, needDev_ = 0; // ready time behind the entry's due time (delay included), seconds
     bool needKnown_ = false;
+    void addNeed(double need);
     void waitAsyncJobs();
     bool workAsync(const gfx::CommandFrame& frame, double mediaNow, double delay);
     FgPlaybackStats stats_;
