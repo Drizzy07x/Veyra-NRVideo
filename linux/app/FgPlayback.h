@@ -100,6 +100,8 @@ private:
     int takeImage();
     void releaseImage(int index);
     double stepCost(size_t step) const;
+    double jobCost(const Job& job, size_t fromStep) const;
+    void readChunkTimes();
     void dropEntry(uint64_t id);
 
     gfx::VulkanContext* gpu_ = nullptr;
@@ -123,6 +125,15 @@ private:
     double budgetMs_ = 5.0, refreshMs_ = 1000.0 / 60.0;
     std::vector<double> stepMs_;        // estimated, then measured GPU time per network step
     bool profiling_ = false, measured_ = false;
+    // Continuous calibration: GPU time of each frame's piece of network work against its
+    // estimate, as a factor on stepMs_ (follows clock changes and reuse).
+    static constexpr uint32_t kChunkSlots = 16;
+    VkQueryPool chunkQueries_ = VK_NULL_HANDLE;
+    double chunkEstimate_[kChunkSlots] = {};
+    bool chunkPending_[kChunkSlots] = {};
+    uint32_t nextChunk_ = 0;
+    double timestampNs_ = 1.0;
+    double factor_ = 1.0;
     FgPlaybackStats stats_;
 };
 

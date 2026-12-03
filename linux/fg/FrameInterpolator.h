@@ -71,6 +71,8 @@ public:
     // A generation begun but not finished (its network steps were not all recorded): the
     // next one cannot reuse the encoder features.
     void abandon() { featuresValid_ = false; }
+    // The encoder reuse beginGenerate() would choose for this pair now.
+    fg::EncoderReuse predictReuse(int earlier, int later) const;
 
 private:
     bool unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output);

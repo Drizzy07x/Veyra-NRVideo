@@ -133,6 +133,13 @@ bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlie
     return true;
 }
 
+EncoderReuse FrameInterpolator::predictReuse(int earlier, int later) const
+{
+    if (earlier < 0 || later < 0 || earlier >= int(kSlots) || later >= int(kSlots) || !featuresValid_) return EncoderReuse::None;
+    if (serial_[earlier] == featureEarlier_ && serial_[later] == featureLater_) return EncoderReuse::Same;
+    return serial_[earlier] == featureLater_ ? EncoderReuse::Shift : EncoderReuse::None;
+}
+
 bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output)
 {
     if (output.width != config_.width || output.height != config_.height) return false;
