@@ -430,7 +430,17 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
         if (fgActive()) {
             // Frame generation: source frames go to the interpolator ahead of their
             // time; what is shown is decided in record() by fg_.present().
-            if (!pending_ && !queue_.empty() && fg_.wantsSource() && (!paused_ || !haveFrame_)) {
+            if (live() && !paused_) {
+                // Live: a frame whose successor is already due would only be passed over, and
+                // keeping it would hold every later frame back by one interval for good (the
+                // queue never drains). Drop it, as without frame generation.
+                const auto due = now - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(liveDelay_));
+                while (queue_.size() > 1 && queue_[1].arrival <= due) {
+                    queue_.pop_front();
+                    ++dropped_;
+                }
+            }
+            if (!pending_ && !queue_.empty() && fg_.wantsSource(live()) && (!paused_ || !haveFrame_)) {
                 pending_ = std::move(queue_.front());
                 queue_.pop_front();
                 picked = true;
@@ -688,7 +698,16 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
         if (lastArrival_ >= 0 && arrival > lastArrival_ && arrival - lastArrival_ < 0.25)
             arrivalInterval_ = 0.9 * arrivalInterval_ + 0.1 * (arrival - lastArrival_);
         lastArrival_ = arrival;
-        liveDelay_ = std::clamp(2.0 * arrivalInterval_, 0.02, 0.1);
+        // With frame generation the in-between picture is due half an interval before the newer
+        // picture, so the delay must also cover its computation (spread over refreshes) and one
+        // refresh of margin. The target moves slowly: every change shifts the clock.
+        double target = 2.0 * arrivalInterval_;
+        if (fgActive()) {
+            const double wall = fg_.pictureWallMs() / 1000.0;
+            if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + wall + fg_.refreshSeconds());
+        }
+        target = std::clamp(target, 0.02, 0.1);
+        liveDelay_ = liveDelay_ <= 0 ? target : liveDelay_ + 0.05 * (target - liveDelay_);
         next.ptsSeconds = arrival;
         next.discontinuity = false;
     }

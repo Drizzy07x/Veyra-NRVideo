@@ -9,6 +9,7 @@
 #include <QSGTexture>
 
 #include <cmath>
+#include <cstdlib>
 #include <format>
 
 namespace veyra::lnx::app {
@@ -50,8 +51,11 @@ void VideoView::itemChange(ItemChange change, const ItemChangeData& value)
                 Qt::DirectConnection);
             frameSwapped_ = connect(w, &QQuickWindow::frameSwapped, this, &VideoView::onFrameSwapped, Qt::DirectConnection);
             if (s_engine && w->screen()) {
-                s_engine->setRefreshRate(w->screen()->refreshRate());
-                log::info(kComponent, std::format("screen refresh {:.1f} Hz", w->screen()->refreshRate()));
+                // VEYRA_REFRESH_HZ: tests in a headless compositor stand in for a faster display.
+                const char* forced = std::getenv("VEYRA_REFRESH_HZ");
+                const double hz = forced && std::atof(forced) > 1 ? std::atof(forced) : w->screen()->refreshRate();
+                s_engine->setRefreshRate(hz);
+                log::info(kComponent, std::format("screen refresh {:.1f} Hz", hz));
             }
             wake();
         }

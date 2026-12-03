@@ -42,7 +42,7 @@ public:
     // the first (the earlier picture of the next job), plus the one being pushed, needs a
     // ring slot of its own.
     static constexpr uint32_t kAhead = 3;
-    static_assert(kAhead + 2 <= fg::FrameInterpolator::kSlots);
+    static_assert(kAhead + 3 <= fg::FrameInterpolator::kSlots);   // live takes one more
 
     bool create(gfx::VulkanContext& gpu, const std::string& shaderDir);
     void destroy();
@@ -60,7 +60,7 @@ public:
     void reset();
 
     // Producer: room for another source picture ahead of the shown one?
-    bool wantsSource() const;
+    bool wantsSource(bool live = false) const;
     // `picture`: linear RGBA16F (the effect chain result), SHADER_READ_ONLY_OPTIMAL.
     bool addSource(const gfx::CommandFrame& frame, const gfx::Image& picture, double pts, bool discontinuity, std::string& error);
     // Worker: network steps for at most the budget of estimated GPU time. A job that
@@ -80,6 +80,10 @@ public:
     // Pictures per source frame actually generated (the display refresh can cap the multiplier).
     uint32_t effectiveMultiplier() const { return effective_; }
     std::string modelName() const { return interpolator_.ready() ? interpolator_.modelName() : std::string(); }
+    // Wall time one in-between picture takes when its work is spread over refreshes at the
+    // budget (current estimate); 0 until the network has been measured.
+    double pictureWallMs() const;
+    double refreshSeconds() const { return refreshMs_ / 1000.0; }
 
 private:
     struct Entry {
@@ -137,6 +141,7 @@ private:
     uint32_t nextChunk_ = 0;
     double timestampNs_ = 1.0;
     double factor_ = 1.0;
+    uint32_t rejectStreak_ = 0;
     FgPlaybackStats stats_;
 };
 
