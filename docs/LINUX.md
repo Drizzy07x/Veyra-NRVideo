@@ -145,9 +145,16 @@ generated: 30 fps at 3X on 60 Hz computes the middle picture only, 60 fps on
 **Live capture**: a live source has no frame ahead of the shown one, so frame
 generation shows it on a delayed timeline: a picture's time is the driver's
 capture timestamp (shifted to the arrival clock), and the display follows
-that clock minus a delay: half a frame interval (the in-between picture is
-due before the newer source) plus the network's time spread over refreshes
-plus one refresh of margin (at least 1.25 intervals, at most 100 ms). That
+that clock minus a delay. The delay is how far behind its source time each
+in-between picture can be shown: predicted when its job is admitted (the
+network's steps fill the rest of that frame and then whole refreshes, and
+the picture is shown in the recording of the frame that runs its last step)
+and measured when it is ready, tracked as mean + 3 deviations + 2 ms. The
+phase between capture and display drifts slowly, so the delay follows it
+(20-27 ms at 1080p60 on 120 Hz, a sawtooth of about a minute) instead of
+always covering the worst phase with a whole refresh; it never goes below
+half an interval plus a refresh, or 20 ms (lower floors dropped pictures when
+the phase wraps), nor above 100 ms. That
 delay is added latency; the panel status shows it, and the log prints a
 `live latency` line every second (driver timestamp -> dequeued -> queued ->
 recorded, plus the display delay). Frames whose successor is already due are
@@ -157,8 +164,9 @@ their time) for tests without a capture device; `VEYRA_REFRESH_HZ` overrides
 the detected refresh rate (a headless KWin only draws at 60 Hz).
 
 Measured with a USB3 capture card (1080p60 YUYV) on a 120 Hz display, RX 7700,
-rife_v4.26 at scale 0.5: 60 in-between pictures per second with no late ones,
-display delay 29 ms. About 16 ms between the driver's frame-start timestamp
+rife_v4.26 at scale 0.5: 60 in-between pictures per second, display delay
+23.4 ms on average over 4 minutes (29 ms with the earlier fixed formula), 2
+late pictures after startup. About 16 ms between the driver's frame-start timestamp
 and the dequeue is the USB transfer of one frame (MJPEG measured 19 ms, so
 YUYV stays the default); YUYV becomes NV12 in one pass in the capture reader
 (about 0.8 ms). With the GPU in its default power profile the RX 7700 runs

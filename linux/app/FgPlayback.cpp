@@ -354,7 +354,19 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
 
 double FgPlayback::requiredDelaySeconds() const
 {
-    return needKnown_ ? std::max(0.0, needMean_ + 3.0 * needDev_ + 0.001) : 0.0;
+    return needKnown_ ? std::max(0.0, needMean_ + 3.0 * needDev_ + (async_ ? 0.001 : 0.002)) : 0.0;
+}
+
+void FgPlayback::addNeed(double need)
+{
+    if (!needKnown_) {
+        needMean_ = need;
+        needDev_ = 0.002;
+        needKnown_ = true;
+    } else {
+        needDev_ = 0.95 * needDev_ + 0.05 * std::abs(need - needMean_);
+        needMean_ = 0.95 * needMean_ + 0.05 * need;
+    }
 }
 
 bool FgPlayback::workAsync(const gfx::CommandFrame& frame, double mediaNow, double delay)
@@ -375,15 +387,7 @@ bool FgPlayback::workAsync(const gfx::CommandFrame& frame, double mediaNow, doub
         resultState_[size_t(job.result)] = 2;   // free once this frame is submitted
         // How far behind its picture's time it became ready, counting the display delay: the
         // delay that would have shown it in time (every run, also those that came too late).
-        const double need = mediaNow + delay - job.time;
-        if (!needKnown_) {
-            needMean_ = need;
-            needDev_ = 0.002;
-            needKnown_ = true;
-        } else {
-            needDev_ = 0.95 * needDev_ + 0.05 * std::abs(need - needMean_);
-            needMean_ = 0.95 * needMean_ + 0.05 * need;
-        }
+        addNeed(mediaNow + delay - job.time);
         for (auto& e : entries_)
             if (e.id == job.entry) {
                 if (!interpolator_.finishFrom(frame, job.later, results_[size_t(job.result)].buffer, outputs_[size_t(job.image)]))
@@ -468,14 +472,21 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
         const size_t count = net.stepCount();
         if (!job.started) {
             if (profiling_) {
-                // Wall time this job needs: its GPU time (plus the network work already in this
-                // frame) at the average room per refresh. The source work is already in that
-                // average, as in the live delay (pictureWallMs), so it is not charged again here.
+                // When this job's picture can be shown: the steps fill what is left of this
+                // frame, then the average room of the following ones; it is ready in the
+                // recording of the frame that runs its last step, so whole refreshes from now
+                // (present() runs after work() in the same frame).
                 const double total = jobCost(job, 0);
-                const double wallSeconds = (total + network) * (refreshMs_ / averageBudgetMs()) / 1000.0;
+                const double room = std::max(0.0, budgetMs_ - spent);
+                const double frames = total <= room ? 0.0 : std::ceil((total - room) / averageBudgetMs());
+                const double wallSeconds = frames * refreshMs_ / 1000.0;
                 double due = 1e18;
                 for (const auto& e : entries_)
                     if (e.id == job.entry) due = e.time;
+                // The display delay this picture needs (live): how far behind its source time it
+                // can be shown. Every job counts, also a rejected one, so a delay set too low
+                // rises again.
+                if (due < 1e17) addNeed(mediaNow + wallSeconds + delay - due);
                 if (mediaNow + wallSeconds > due) {
                     // Rejected jobs give no timings, so an estimate taken while the GPU was idle and
                     // clocked down would never be corrected (nothing runs, the clocks stay down):
@@ -537,6 +548,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
         if (!interpolator_.finishGenerate(frame, job.later, outputs_[size_t(job.image)])) return false;
         for (auto& e : entries_)
             if (e.id == job.entry) e.ready = true;
+        addNeed(mediaNow + delay - job.time);   // when it really became ready
         jobs_.pop_front();
         if (spent >= budgetMs_) break;
     }
