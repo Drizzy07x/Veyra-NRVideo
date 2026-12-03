@@ -191,6 +191,18 @@ back. Keeping the card out of autosuspend avoids that:
 `ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="345f", ATTR{idProduct}=="2131", ATTR{power/control}="on"`
 in a udev rule.
 
+Static pixels keep the sources: the network warps with a flow computed at
+reduced resolution (scale 0.5 at 1080p), which erodes thin static detail, so
+on a 120 Hz display static text alternated sharp/eroded and trembled. Where
+the earlier and newer source pictures agree within capture noise (mean change
+over a 9x9 area below 1.5/255, fully generated above 3/255), the in-between
+picture is their blend at the timestep (RifeFrameUnpack.hlsl). Measured on a
+lossless PS5 menu capture: frame-to-frame change on static text 11.7-18.8 ->
+0.3-0.4 (the raw capture: 0.6-0.8); on the moving known-answer clip quality
+is unchanged (23.83 dB at scale 0.5, 29.87 dB at scale 1). SMAA T2x (temporal)
+also makes static text on captured video shimmer (4-6 against 0.8 for SMAA
+alone): the capture has no camera jitter to accumulate.
+
 `VEYRA_FG_ASYNC=1` runs the network whole on an async compute queue (a
 compute-only queue family, buffers shared by both families) instead of in
 slices inside Qt Quick's frames; results are picked up by the next frame

@@ -70,7 +70,7 @@ public:
     // next run may reuse their encoder features.
     bool recordJob(const gfx::CommandFrame& computeFrame, int earlier, int later, float t, VkBuffer result);
     // Then, on the graphics queue once that submission completed: `result` into `output`.
-    bool finishFrom(const gfx::CommandFrame& frame, int later, VkBuffer result, gfx::Image& output);
+    bool finishFrom(const gfx::CommandFrame& frame, int earlier, int later, float t, VkBuffer result, gfx::Image& output);
     VkDeviceSize outputBytes() const { return VkDeviceSize(paddedW_) * paddedH_ * 3 * 4; }
     // The picture of a slot itself, through the same conversion (shown real frames).
     bool slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output);
@@ -84,7 +84,10 @@ public:
     fg::EncoderReuse predictReuse(int earlier, int later) const;
 
 private:
-    bool unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output);
+    // `earlier` / `t`: static pixels blend the two source pictures (see RifeFrameUnpack.hlsl);
+    // earlier == slot with t = 1 shows the slot's picture.
+    bool unpack(const gfx::CommandFrame& frame, VkBuffer generated, int earlier, int slot, float t, VkDeviceSize flagsOffset,
+        gfx::Image& output);
 
     gfx::VulkanContext* context_ = nullptr;
     InterpolatorConfig config_;
@@ -100,6 +103,8 @@ private:
     // Encoder reuse: the pictures (push serials) the network's features belong to.
     uint64_t serial_[kSlots] = {};
     uint64_t featureEarlier_ = 0, featureLater_ = 0, pendingEarlier_ = 0, pendingLater_ = 0;
+    int pendingEarlierSlot_ = -1;   // the running job's earlier slot and timestep (finishGenerate)
+    float pendingT_ = 0.5f;
     bool featuresValid_ = false;
 };
 

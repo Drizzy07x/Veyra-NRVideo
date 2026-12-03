@@ -390,7 +390,7 @@ bool FgPlayback::workAsync(const gfx::CommandFrame& frame, double mediaNow, doub
         addNeed(mediaNow + delay - job.time);
         for (auto& e : entries_)
             if (e.id == job.entry) {
-                if (!interpolator_.finishFrom(frame, job.later, results_[size_t(job.result)].buffer, outputs_[size_t(job.image)]))
+                if (!interpolator_.finishFrom(frame, job.earlier, job.later, job.t, results_[size_t(job.result)].buffer, outputs_[size_t(job.image)]))
                     return false;
                 e.ready = true;
             }

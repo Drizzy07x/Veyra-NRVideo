@@ -130,6 +130,8 @@ bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlie
     featuresValid_ = false;   // until finishGenerate: the run may be abandoned
     pendingEarlier_ = first;
     pendingLater_ = second;
+    pendingEarlierSlot_ = earlier;
+    pendingT_ = t;
     return true;
 }
 
@@ -140,15 +142,18 @@ EncoderReuse FrameInterpolator::predictReuse(int earlier, int later) const
     return serial_[earlier] == featureLater_ ? EncoderReuse::Shift : EncoderReuse::None;
 }
 
-bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output)
+bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generated, int earlier, int slot, float t,
+    VkDeviceSize flagsOffset, gfx::Image& output)
 {
+    if (earlier < 0 || earlier >= int(kSlots)) return false;
     if (output.width != config_.width || output.height != config_.height) return false;
     VkCommandBuffer cmd = frame.cmd;
     gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    const uint32_t c[4] = {config_.width, config_.height, paddedW_, paddedH_};
+    const uint32_t c[8] = {config_.width, config_.height, paddedW_, paddedH_, bits(t), earlier != slot ? 1u : 0u, 0, 0};
     const gfx::PassResource ru[] = {gfx::PassResource::uavBuffer(0, generated), gfx::PassResource::uavBuffer(1, planes_[slot].buffer),
-        gfx::PassResource::uavBuffer(2, flags_.buffer, flagsOffset, kFlagsStride), gfx::PassResource::uav(3, output.view)};
+        gfx::PassResource::uavBuffer(2, flags_.buffer, flagsOffset, kFlagsStride), gfx::PassResource::uav(3, output.view),
+        gfx::PassResource::uavBuffer(4, planes_[earlier].buffer)};
     if (!unpack_.dispatch(frame, ru, c, sizeof(c), (config_.width + 15) / 16, (config_.height + 15) / 16)) return false;
     gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -161,7 +166,7 @@ bool FrameInterpolator::finishGenerate(const gfx::CommandFrame& frame, int later
     featureEarlier_ = pendingEarlier_;
     featureLater_ = pendingLater_;
     featuresValid_ = true;
-    return unpack(frame, net_.outputBuffer(), later, kFlagsStride * VkDeviceSize(later), output);
+    return unpack(frame, net_.outputBuffer(), pendingEarlierSlot_, later, pendingT_, kFlagsStride * VkDeviceSize(later), output);
 }
 
 bool FrameInterpolator::recordJob(const gfx::CommandFrame& computeFrame, int earlier, int later, float t, VkBuffer result)
@@ -175,17 +180,17 @@ bool FrameInterpolator::recordJob(const gfx::CommandFrame& computeFrame, int ear
     return true;
 }
 
-bool FrameInterpolator::finishFrom(const gfx::CommandFrame& frame, int later, VkBuffer result, gfx::Image& output)
+bool FrameInterpolator::finishFrom(const gfx::CommandFrame& frame, int earlier, int later, float t, VkBuffer result, gfx::Image& output)
 {
     if (!ready() || later < 0 || later >= int(kSlots)) return false;
     bufferBarrier(frame.cmd);
-    return unpack(frame, result, later, kFlagsStride * VkDeviceSize(later), output);
+    return unpack(frame, result, earlier, later, t, kFlagsStride * VkDeviceSize(later), output);
 }
 
 bool FrameInterpolator::slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output)
 {
     if (!ready() || slot < 0 || slot >= int(kSlots)) return false;
-    return unpack(frame, planes_[slot].buffer, slot, kFlagsStride * kSlots, output);
+    return unpack(frame, planes_[slot].buffer, slot, slot, 1.0f, kFlagsStride * kSlots, output);
 }
 
 bool FrameInterpolator::generate(const gfx::CommandFrame& frame, float t, gfx::Image& output)
