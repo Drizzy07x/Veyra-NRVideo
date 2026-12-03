@@ -54,6 +54,8 @@ template <typename F> void forEachRead(const PlanStep& s, F&& fn)
         for (const auto& p : s.warpSource.parts) fn(p);
         fn(s.warpFlow);
     }
+    if (s.hasUpsample)
+        for (const auto& p : s.upSource.parts) fn(p);
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -69,6 +71,8 @@ template <typename F> void forEachView(PlanStep& s, F&& fn)
         for (auto& p : s.warpSource.parts) fn(p);
         fn(s.warpFlow);
     }
+    if (s.hasUpsample)
+        for (auto& p : s.upSource.parts) fn(p);
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -287,6 +291,7 @@ private:
     bool planNode(size_t index, std::string& error);
     void eliminateDeadSteps();
     void foldWarps();
+    void foldUpsamples();
     bool allocate(std::string& error);
 
     const OnnxModel& model_;
@@ -786,6 +791,76 @@ void Planner::foldWarps()
     plan_.steps = std::move(kept);
 }
 
+// An upsampling Resize (a flow block's output brought to full resolution) whose channels
+// from `keep` on are only read by downscaling Resize steps: it writes channels [0, keep)
+// only (the flow, which element-wise steps need at full resolution), and the downscaling
+// steps sample the other channels from the low-resolution source themselves.
+void Planner::foldUpsamples()
+{
+    for (size_t i = 0; i < plan_.steps.size(); ++i) {
+        PlanStep& u = plan_.steps[i];
+        if (u.op != StepOp::Resize || u.hasWarp || u.alignCorners || u.scaleX <= 1.0f || u.scaleY <= 1.0f || u.out.space != Space::Arena ||
+            u.out.dims[0] != 1 || u.source.parts.size() > 4)
+            continue;
+        const uint32_t storage = u.out.storage;
+        const int64_t plane = u.out.dims[2] * u.out.dims[3], channels = u.out.dims[1];
+        int64_t keep = 0;   // channels other steps read: [0, keep)
+        std::vector<size_t> lazy;
+        bool foldable = true;
+        for (size_t j = 0; j < plan_.steps.size() && foldable; ++j) {
+            if (j == i) continue;
+            const PlanStep& r = plan_.steps[j];
+            if (r.out.space == Space::Arena && r.out.storage == storage) { foldable = false; break; }
+            const bool downscale = r.op == StepOp::Resize && !r.alignCorners && r.scaleX < 1.0f && r.scaleY < 1.0f && !r.hasUpsample;
+            bool any = false;
+            forEachRead(r, [&](const TensorView& v) {
+                if (v.space != Space::Arena || v.storage != storage) return;
+                any = true;
+                const int64_t c0 = int64_t(v.offset - u.out.offset) / plane;
+                bool viaPart = false;
+                for (const auto& p : r.source.parts) viaPart = viaPart || (&p == &v);
+                if (!(downscale && viaPart)) keep = std::max(keep, c0 + v.dims[1]);
+            });
+            if (any && j < i) foldable = false;
+            if (any && downscale) lazy.push_back(j);
+        }
+        if (!foldable || lazy.empty() || keep >= channels) continue;
+        // Readers below `keep` stay on the written tensor; parts from `keep` on are computed on read.
+        bool used = false;
+        for (const size_t j : lazy) {
+            PlanStep& r = plan_.steps[j];
+            Operand rebuilt;
+            std::copy(r.source.dims, r.source.dims + 4, rebuilt.dims);
+            for (const auto& p : r.source.parts) {
+                if (p.space != Space::Arena || p.storage != storage) { rebuilt.parts.push_back(p); continue; }
+                const int64_t c0 = int64_t(p.offset - u.out.offset) / plane;
+                if (c0 + p.dims[1] <= keep) { rebuilt.parts.push_back(p); continue; }
+                if (c0 < keep) { foldable = false; break; }
+                TensorView v = p;
+                v.space = Space::Upsample;
+                v.storage = 0;
+                v.offset = uint64_t(c0);
+                rebuilt.parts.push_back(v);
+                used = true;
+            }
+            if (!foldable) break;
+            r.source = rebuilt;
+            r.hasUpsample = true;
+            r.upSource = u.source;
+            r.upScaleX = u.scaleX;
+            r.upScaleY = u.scaleY;
+        }
+        if (!foldable || !used) continue;   // (a partial rewrite cannot happen: c0 < keep stops before any change in practice)
+        if (keep == 0) {
+            u.out.dims[1] = 0;   // nothing else reads it: drop the step below
+        } else {
+            u.source = channelSlice(u.source, 0, keep);
+            u.out.dims[1] = keep;
+        }
+    }
+    std::erase_if(plan_.steps, [](const PlanStep& s) { return s.op == StepOp::Resize && s.out.dims[1] == 0; });
+}
+
 void Planner::eliminateDeadSteps()
 {
     std::set<uint32_t> live;
@@ -1021,6 +1096,7 @@ bool Planner::run(uint32_t height, uint32_t width, std::string& error)
     }
     eliminateDeadSteps();
     foldWarps();
+    foldUpsamples();
     if (!allocate(error)) return false;
 
     plan_.summary = std::format("{}x{}: {} steps, fp16 arena {:.1f} MB, constants {:.1f} MB, {:.2f} GMAC",

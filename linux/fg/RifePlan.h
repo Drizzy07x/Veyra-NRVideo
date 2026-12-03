@@ -36,6 +36,8 @@ enum class Space : uint32_t {
     Output = 3,     // fp32 model output [1, 3, H, W]
     Warp = 4,       // Resize operand part only: computed on read by the step's warp
                     // (offset = n << 16 | first channel of the warped tensor)
+    Upsample = 5,   // Resize operand part only: computed on read by the step's upsample
+                    // (offset = first channel of the upsampled tensor)
 };
 
 // Offsets and strides in elements of the view's space.
@@ -108,6 +110,11 @@ struct PlanStep {
     TensorView warpFlow;
     float warpScaleX = 1, warpScaleY = 1;
     bool warpAlign = false, warpBorder = true;
+    // Resize: an upsampling Resize folded into this step for some channels: parts in
+    // Space::Upsample are bilinear samples of upSource (half_pixel, scales upScaleX/Y).
+    bool hasUpsample = false;
+    Operand upSource;
+    float upScaleX = 1, upScaleY = 1;
 
     uint64_t macs = 0;                // multiply-adds (Conv / Deconv), for reporting
     bool encoder = false;             // batch n depends only on picture n (the feature encoder)

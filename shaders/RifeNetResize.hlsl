@@ -34,7 +34,33 @@ cbuffer Constants : register(b0)
     float warpScaleX;
     float warpScaleY;
     uint pad2, pad3;
+    // Folded upsampling Resize (parts in space 5): its low-resolution source and scales.
+    uint4 upInfo[4];
+    uint4 upStrides[4];
+    uint4 upDims;           // N, C, H, W of the low-resolution source
+    float upScaleX;
+    float upScaleY;
+    uint pad4, pad5;
 };
+
+#define RIFE_UPSAMPLE 5
+
+// Channel c of the folded upsample at full-resolution pixel (py, px): half_pixel bilinear.
+float upValue(uint c, uint py, uint px)
+{
+    uint s = 0;
+    while (s + 1 < 4 && c >= upInfo[s].z) ++s;
+    const uint base = upInfo[s].x + (c - upInfo[s].y) * upStrides[s].y;
+    const uint sy = upStrides[s].z, sx = upStrides[s].w, space = upInfo[s].w;
+    const float fy0 = clamp((float(py) + 0.5) / upScaleY - 0.5, 0.0, float(upDims.z - 1));
+    const float fx0 = clamp((float(px) + 0.5) / upScaleX - 0.5, 0.0, float(upDims.w - 1));
+    const uint y0 = uint(fy0), x0 = uint(fx0);
+    const uint y1 = min(y0 + 1, upDims.z - 1), x1 = min(x0 + 1, upDims.w - 1);
+    const float fy = fy0 - float(y0), fx = fx0 - float(x0);
+    const float top = lerp(loadAt(space, base + y0 * sy + x0 * sx), loadAt(space, base + y0 * sy + x1 * sx), fx);
+    const float bot = lerp(loadAt(space, base + y1 * sy + x0 * sx), loadAt(space, base + y1 * sy + x1 * sx), fx);
+    return lerp(top, bot, fy);
+}
 
 #define RIFE_WARP 4
 
@@ -99,6 +125,14 @@ void main(uint3 id : SV_DispatchThreadID)
     uint o = outOffset + n * inDims.y * plane + y * outW + x;
     for (uint seg = 0; seg < segments; ++seg) {
         const uint space = segInfo[seg].w, sy = segStrides[seg].z, sx = segStrides[seg].w;
+        if (space == RIFE_UPSAMPLE) {
+            const uint uc = segInfo[seg].x;
+            for (uint ch = segInfo[seg].y; ch < segInfo[seg].z; ++ch, o += plane) {
+                const uint c = uc + (ch - segInfo[seg].y);
+                storeAt(outSpace, o, w00 * upValue(c, y0, x0) + w01 * upValue(c, y0, x1) + w10 * upValue(c, y1, x0) + w11 * upValue(c, y1, x1));
+            }
+            continue;
+        }
         if (space == RIFE_WARP) {
             // The four resize taps, each a warp of the source at that grid pixel.
             const uint wn = segInfo[seg].x >> 16, wc = segInfo[seg].x & 0xffff;
