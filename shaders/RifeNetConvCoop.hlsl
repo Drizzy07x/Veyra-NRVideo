@@ -49,6 +49,7 @@ cbuffer Constants : register(b0)
     uint groupsX;
     uint ocGroups;       // here: 32-channel groups
     float alpha;
+    uint nBase;          // first batch index of this dispatch (encoder reuse runs batch 1 only)
 };
 
 StructuredBuffer<float16_t> weightsH : register(t4);
@@ -76,7 +77,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     const uint pixel = (group.y * groupsX + group.x) * 64 + tid;
     const bool active = pixel < plane;
     const uint og = group.z % ocGroups;
-    const uint n = group.z / ocGroups;
+    const uint n = group.z / ocGroups + nBase;
     const uint y = active ? pixel / outW : 0, x = active ? pixel % outW : 0;
     const int y0 = int(y * stride) - int(pad), x0 = int(x * stride) - int(pad);
     const uint channels = inDims.y, k = kernelSize, kk = k * k;

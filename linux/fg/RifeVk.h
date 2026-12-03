@@ -28,6 +28,12 @@ struct StepTiming {
     uint64_t macs = 0;
 };
 
+// What the next run may take from the previous one (the feature encoder runs per picture):
+//   None   both pictures are new;
+//   Shift  the earlier picture is the previous run's later one (consecutive pairs);
+//   Same   both pictures are the previous run's (another timestep of the same pair).
+enum class EncoderReuse { None, Shift, Same };
+
 class RifeNet {
 public:
     RifeNet();
@@ -57,6 +63,10 @@ public:
     // the same visibility rules as record() at both ends.
     bool recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end);
     size_t stepCount() const;
+    // Applies to the runs recorded after it, until changed. Only valid when the previous run
+    // completed all its encoder steps on the pictures the caller says.
+    void setEncoderReuse(EncoderReuse reuse);
+    bool encoderReusable() const;
 
     // GPU timestamps around every step of the next record() calls (tests, --bench).
     void setProfiling(bool enabled);

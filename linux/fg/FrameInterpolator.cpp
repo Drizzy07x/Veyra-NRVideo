@@ -105,6 +105,7 @@ int FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& pi
     }
     newest_ = slot;
     ++pushes_;
+    serial_[slot] = pushes_;
     if (frames_ < 2) ++frames_;
     return slot;
 }
@@ -120,6 +121,15 @@ bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlie
     vkCmdCopyBuffer(cmd, planes_[later].buffer, net_.inputBuffer(), 1, &b);
     vkCmdFillBuffer(cmd, net_.inputBuffer(), planeBytes * 6, planeBytes, bits(t));
     bufferBarrier(cmd);
+    // The feature encoder only runs for pictures the previous run did not have.
+    const uint64_t first = serial_[earlier], second = serial_[later];
+    fg::EncoderReuse reuse = fg::EncoderReuse::None;
+    if (featuresValid_ && first == featureEarlier_ && second == featureLater_) reuse = fg::EncoderReuse::Same;
+    else if (featuresValid_ && first == featureLater_) reuse = fg::EncoderReuse::Shift;
+    net_.setEncoderReuse(reuse);
+    featuresValid_ = false;   // until finishGenerate: the run may be abandoned
+    pendingEarlier_ = first;
+    pendingLater_ = second;
     return true;
 }
 
@@ -141,6 +151,9 @@ bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generate
 bool FrameInterpolator::finishGenerate(const gfx::CommandFrame& frame, int later, gfx::Image& output)
 {
     if (!ready() || later < 0 || later >= int(kSlots)) return false;
+    featureEarlier_ = pendingEarlier_;
+    featureLater_ = pendingLater_;
+    featuresValid_ = true;
     return unpack(frame, net_.outputBuffer(), later, kFlagsStride * VkDeviceSize(later), output);
 }
 

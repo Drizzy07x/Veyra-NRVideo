@@ -48,7 +48,7 @@ struct ConvConstants {
     Segments seg;
     uint32_t inDims[4], resStrides[4];
     uint32_t resOffset, resSpace, outOffset, outSpace, outChannels, outH, outW, kernelSize, stride, pad;
-    uint32_t weightOffset4, biasOffset, betaOffset, flags, groupsX, ocGroups, alpha;
+    uint32_t weightOffset4, biasOffset, betaOffset, flags, groupsX, ocGroups, alpha, nBase;
 };
 struct EltwiseConstants {
     uint32_t outDims[4], outStrides[4], aStrides[4], bStrides[4];
@@ -120,6 +120,7 @@ struct RifeNet::Impl {
     uint64_t deconvCellsMin = 4096;     // sub-pixel deconvolution from this many cells x groups (RX 7700)
     uint64_t splitBelow = 256;          // blocked 3x3: split the channels below this many workgroups
     uint32_t forcedPx = 0;              // VEYRA_FG_PX: 1 = plain kernels, 2 / 4 = blocked (tuning)
+    EncoderReuse reuse = EncoderReuse::None;
     bool ok = false;
     VkQueryPool queries = VK_NULL_HANDLE;
     uint32_t queryCount = 0;
@@ -274,6 +275,10 @@ struct RifeNet::Impl {
         case StepOp::Conv:
         case StepOp::Deconv: {
             ConvConstants c{};
+            // Encoder reuse: batch 0 was carried over, only batch 1 runs.
+            const bool onlySecond = s.encoder && reuse == EncoderReuse::Shift;
+            c.nBase = onlySecond ? 1 : 0;
+            const uint32_t batches = onlySecond ? 1u : uint32_t(s.out.dims[0]);
             fillSegments(c.seg, s.source);
             put4(c.inDims, s.source.dims);
             if (s.residual) {
@@ -308,8 +313,9 @@ struct RifeNet::Impl {
                 uint32_t gx = 0, gy = 0;
                 splitGroups((pixels + 63) / 64, gx, gy);
                 c.groupsX = gx;
-                return coopConv.dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
+                return coopConv.dispatch(frame, r, &c, sizeof(c), gx, gy, batches * c.ocGroups);
             }
+            // Kernel choice from the full batch, so a reuse run sums in the same order as a full one.
             const uint64_t batchGroups = uint64_t(s.out.dims[0]) * c.ocGroups;
             const uint32_t px = forcedPx ? forcedPx : blockedPixels(s, pixels, batchGroups);
             if (s.op == StepOp::Conv && s.kernel == 3 && s.pad == 1 && (s.stride == 1 || s.stride == 2) && c.outChannels > 4 &&
@@ -320,7 +326,7 @@ struct RifeNet::Impl {
                 uint32_t gx = 0, gy = 0;
                 splitGroups((cells + perGroup - 1) / perGroup, gx, gy);
                 c.groupsX = gx;
-                return conv3[s.stride - 1][px == 4][sp].dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
+                return conv3[s.stride - 1][px == 4][sp].dispatch(frame, r, &c, sizeof(c), gx, gy, batches * c.ocGroups);
             }
             ConvVariant variant = c.outChannels <= 4 ? PlainOct4 : Plain;
             uint32_t perGroup = 64;
@@ -336,7 +342,7 @@ struct RifeNet::Impl {
             uint32_t gx = 0, gy = 0;
             splitGroups((cells + perGroup - 1) / perGroup, gx, gy);
             c.groupsX = gx;
-            return convs[variant].dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
+            return convs[variant].dispatch(frame, r, &c, sizeof(c), gx, gy, batches * c.ocGroups);
         }
         case StepOp::Eltwise: {
             EltwiseConstants c{};
@@ -427,6 +433,14 @@ struct RifeNet::Impl {
     {
         if (!ok || begin > end || end > plan.steps.size()) return false;
         VkCommandBuffer cmd = frame.cmd;
+        if (!plan.encoderReusable) reuse = EncoderReuse::None;
+        if (begin == 0 && reuse == EncoderReuse::Shift) {
+            // The later picture's features become the earlier picture's.
+            std::vector<VkBufferCopy> copies;
+            for (const auto& carry : plan.encoderCarry) copies.push_back({carry.from * 2, carry.to * 2, carry.elements * 2});
+            if (!copies.empty()) vkCmdCopyBuffer(cmd, arena.buffer, arena.buffer, uint32_t(copies.size()), copies.data());
+            memoryBarrier(cmd);
+        }
         if (!constantsUploaded) {
             const VkBufferCopy copy{0, 0, VkDeviceSize(plan.constants.size()) * 4};
             vkCmdCopyBuffer(cmd, staging.buffer, constants.buffer, 1, &copy);
@@ -443,6 +457,10 @@ struct RifeNet::Impl {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, 0);
         }
         for (size_t i = begin; i < end; ++i) {
+            if (plan.steps[i].encoder && reuse == EncoderReuse::Same) {
+                if (timing) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queries, uint32_t(i + 1));
+                continue;
+            }
             if (!dispatchStep(frame, plan.steps[i], i)) {
                 log::error(kComponent, std::format("dispatch failed at step {} ({})", i, plan.steps[i].name));
                 return false;
@@ -490,6 +508,8 @@ const std::string& RifeNet::modelName() const { return impl_->modelName; }
 VkBuffer RifeNet::inputBuffer() const { return impl_->ok ? impl_->input.buffer : VK_NULL_HANDLE; }
 VkBuffer RifeNet::outputBuffer() const { return impl_->ok ? impl_->output.buffer : VK_NULL_HANDLE; }
 bool RifeNet::record(const gfx::CommandFrame& frame) { return impl_->record(frame, 0, impl_->plan.steps.size()); }
+void RifeNet::setEncoderReuse(EncoderReuse reuse) { impl_->reuse = reuse; }
+bool RifeNet::encoderReusable() const { return impl_->ok && impl_->plan.encoderReusable; }
 bool RifeNet::recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end) { return impl_->record(frame, begin, end); }
 size_t RifeNet::stepCount() const { return impl_->plan.steps.size(); }
 

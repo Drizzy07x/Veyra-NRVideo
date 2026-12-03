@@ -274,7 +274,10 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
         if (!e.real) {
             if (!e.ready) {
                 ++stats_.late;
+                const size_t before = jobs_.size();
+                const bool running = !jobs_.empty() && jobs_.front().entry == e.id && jobs_.front().started;
                 std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id; });
+                if (running && jobs_.size() < before) interpolator_.abandon();
             }
             releaseImage(e.image);
         }

@@ -100,6 +100,13 @@ struct PlanStep {
     bool flowGrid = false;            // GridSample: in[1] is the flow [N, 2, Ho, Wo]
 
     uint64_t macs = 0;                // multiply-adds (Conv / Deconv), for reporting
+    bool encoder = false;             // batch n depends only on picture n (the feature encoder)
+};
+
+// Encoder outputs that later steps read: after a run on (A, B), batch 1 (B's features) can be
+// moved to batch 0 for a run on (B, C), so the encoder only computes C (RifeNet EncoderReuse).
+struct BatchCarry {
+    uint64_t from = 0, to = 0, elements = 0;   // arena offsets, fp16 elements
 };
 
 struct Plan {
@@ -108,6 +115,8 @@ struct Plan {
     std::vector<float> constants;      // Constants space
     std::vector<PlanStep> steps;
     TensorView input, output;          // dense, Input / Output spaces
+    std::vector<BatchCarry> encoderCarry;
+    bool encoderReusable = false;      // encoder steps are Conv / Deconv with batch 2 only
     uint64_t totalMacs = 0;
     std::string summary;
 };

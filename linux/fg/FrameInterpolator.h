@@ -67,7 +67,10 @@ public:
     bool slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output);
 
     // Seek / new stream / size change: the next push starts a new pair (no cut test).
-    void reset() { frames_ = 0; }
+    void reset() { frames_ = 0; abandon(); }
+    // A generation begun but not finished (its network steps were not all recorded): the
+    // next one cannot reuse the encoder features.
+    void abandon() { featuresValid_ = false; }
 
 private:
     bool unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output);
@@ -83,6 +86,10 @@ private:
     int newest_ = -1;              // slot of the last push
     uint32_t frames_ = 0;          // pushes since reset (saturates at 2)
     uint32_t pushes_ = 0;          // alternates the shot-change luma picture
+    // Encoder reuse: the pictures (push serials) the network's features belong to.
+    uint64_t serial_[kSlots] = {};
+    uint64_t featureEarlier_ = 0, featureLater_ = 0, pendingEarlier_ = 0, pendingLater_ = 0;
+    bool featuresValid_ = false;
 };
 
 } // namespace veyra::lnx::fg

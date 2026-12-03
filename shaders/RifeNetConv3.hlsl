@@ -50,6 +50,7 @@ cbuffer Constants : register(b0)
     uint groupsX;
     uint ocGroups;
     float alpha;
+    uint nBase;          // first batch index of this dispatch (encoder reuse runs batch 1 only)
 };
 
 #if RIFE_SPLIT > 1
@@ -73,7 +74,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     const uint cell = (group.y * groupsX + group.x) * RIFE_PIXELS + local;
     const bool active = cell < outH * cellsPerRow;
     const uint ocg = group.z % ocGroups;
-    const uint n = group.z / ocGroups;
+    const uint n = group.z / ocGroups + nBase;
     const uint y = active ? cell / cellsPerRow : 0, x0 = active ? (cell % cellsPerRow) * RIFE_PX : 0;
     const int iy0 = int(y * RIFE_STRIDE) - 1, ix0 = int(x0 * RIFE_STRIDE) - 1;
     const uint channels = inDims.y;
