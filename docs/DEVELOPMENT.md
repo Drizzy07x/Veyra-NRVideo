@@ -49,4 +49,4 @@ Qt 主程序是 `veyra_qml_ui.exe`。默认开发构建可通过 `Veyra.cmd` 启
 
 PS5 使用新的独立 Chiaki stage，按 `scripts/remoteplay/patches/0001..0005` 顺序打补丁并运行 verify-chiaki-stage.py；保留原 stage。nanopb 生成器需把依赖包的 protobuf/tools/protoc 放入**子进程** PATH。不得改全局 PATH 或复用未核验的生成缓存。
 
-Linux 独立 OBS 模块与验证见 [OBS_FILTER.md](OBS_FILTER.md)。
+Linux 原生 Vulkan 播放器的构建、运行与验证见 [LINUX.md](LINUX.md)；独立 OBS 模块见 [OBS_FILTER.md](OBS_FILTER.md)。

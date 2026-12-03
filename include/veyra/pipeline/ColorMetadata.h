@@ -1,5 +1,9 @@
 #pragma once
-#include "veyra/pipeline/FramePacket.h"
+#ifdef _WIN32
+#include "veyra/pipeline/FramePacket.h" // Windows callers rely on the D3D12 handles too
+#else
+#include "veyra/pipeline/FrameDescription.h"
+#endif
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>

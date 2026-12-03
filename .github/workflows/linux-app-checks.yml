@@ -1,0 +1,52 @@
+name: Linux app checks
+on:
+  push:
+    branches: [main]
+    paths: ['linux/**', 'shaders/**', 'include/veyra/pipeline/**', 'include/veyra/engine/**', 'src/pipeline/ColorGradeTables.cpp', 'src/pipeline/SmaaLookupTables.cpp', 'src/engine/ColorLut.cpp', 'src/beauty/OnnxLite.cpp', 'src/beauty/TfliteLite.cpp', 'include/veyra/beauty/**', 'third_party/nis/**', 'CMakeLists.txt', '.github/workflows/linux-app-checks.yml']
+  pull_request:
+    paths: ['linux/**', 'shaders/**', 'include/veyra/pipeline/**', 'include/veyra/engine/**', 'src/pipeline/ColorGradeTables.cpp', 'src/pipeline/SmaaLookupTables.cpp', 'src/engine/ColorLut.cpp', 'src/beauty/OnnxLite.cpp', 'src/beauty/TfliteLite.cpp', 'include/veyra/beauty/**', 'third_party/nis/**', 'CMakeLists.txt', '.github/workflows/linux-app-checks.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  # Official Linux release of microsoft/DirectXShaderCompiler, pinned by hash.
+  DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
+  DXC_SHA256: 96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1
+jobs:
+  linux-app:
+    runs-on: ubuntu-24.04
+    # Rolling distribution: current Qt 6, Vulkan 1.4 headers, FFmpeg and
+    # lavapipe (software Vulkan) so the GPU self-test runs without a GPU.
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake ninja qt6-base qt6-declarative libpipewire vulkan-headers \
+            vulkan-icd-loader vulkan-swrast vulkan-validation-layers ffmpeg curl
+      - name: Fetch DXC
+        run: |
+          mkdir -p deps/dxc
+          curl -fsSL --retry 3 -o /tmp/dxc.tar.gz "$DXC_URL"
+          echo "$DXC_SHA256  /tmp/dxc.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/dxc.tar.gz -C deps/dxc
+      - name: Configure
+        run: cmake -S . -B out/linux -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON -DVEYRA_LINUX_OBS_FILTER=OFF
+      - name: Build (C++ and HLSL -> SPIR-V)
+        run: cmake --build out/linux --parallel 2
+      - name: GPU self-test on lavapipe
+        run: ctest --test-dir out/linux --output-on-failure --timeout 120 --no-tests=error
+      - name: Self-test under the validation layer (any message fails)
+        run: |
+          out/linux/linux/veyra --selftest --validation 2>&1 | tee selftest.log
+          if grep -q '\[vk-validation\]' selftest.log; then
+            echo "Vulkan validation reported problems"; exit 1
+          fi
+      - name: Verify install layout
+        run: |
+          DESTDIR="$PWD/out/stage" cmake --install out/linux --prefix /usr
+          test -x out/stage/usr/bin/veyra
+          for s in YuvToLinearRgb ColorGradePass VideoDenoise AaLuma NisSdr ScaleBlit RgbToNv12; do test -f out/stage/usr/share/veyra/shaders/$s.spv; done

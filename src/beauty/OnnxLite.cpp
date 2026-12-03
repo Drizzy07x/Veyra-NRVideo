@@ -113,7 +113,8 @@ bool parseAttribute(Reader r, OnnxNode& node, std::string& error)
     std::string name, text;
     std::vector<int64_t> ints;
     std::vector<float> floats;
-    bool isInt = false, isFloat = false, isString = false;
+    OnnxTensor tensor;
+    bool isInt = false, isFloat = false, isString = false, isTensor = false;
     while (r.more()) {
         const uint64_t key = r.varint();
         const uint32_t field = uint32_t(key >> 3), wire = uint32_t(key & 7);
@@ -121,14 +122,16 @@ bool parseAttribute(Reader r, OnnxNode& node, std::string& error)
         else if (field == 2) { readFloats(r, wire, floats); isFloat = true; }
         else if (field == 3) { readInts(r, wire, ints); isInt = true; }
         else if (field == 4 && wire == 2) { text = r.text(); isString = true; }
+        else if (field == 5 && wire == 2) { if (!parseTensor(r.bytes(), tensor, error)) return false; isTensor = true; }
         else if (field == 7) { readFloats(r, wire, floats); isFloat = true; }
         else if (field == 8) { readInts(r, wire, ints); isInt = true; }
-        else if (!r.skip(wire)) break;   // tensor/graph/type fields are not needed for this model family
+        else if (!r.skip(wire)) break;   // graph/type fields are not needed for these model families
     }
     if (r.bad) { error = "malformed attribute"; return false; }
     if (isInt) node.ints[name] = std::move(ints);
     if (isFloat) node.floats[name] = std::move(floats);
     if (isString) node.strings[name] = std::move(text);
+    if (isTensor) node.tensors[name] = std::move(tensor);
     return true;
 }
 

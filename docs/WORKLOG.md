@@ -1,5 +1,43 @@
 # 当前工作日志
 
+## 2026-12-02 Linux 原生版补充：LUT、实时录制、虚拟摄像机、循环修复
+
+在同一工作区继续补齐 Linux 可移植部分（未提交、未推送）。
+- LUT：共用 `src/engine/ColorLut.cpp`（仅在非 Windows 下以可移植 SHA-256 取代 BCrypt，Windows 代码路径不变）；`ColorGradePass` 的 t11 绑定 RGBA32F 3D 纹理，强度与输入空间沿用 `ColorSettings`。导入目录 `~/.local/share/Veyra/luts`（`VEYRA_DATA_DIR` 可覆盖），清单格式同 Windows；导出与播放解析同一名称。界面可导入/选择/调强度，`--lut` 参数用于单次运行。
+- 实时录制（`linux/app/LiveRecorder`、`PresentReadback`）：送显画面（含效果、不含控件）经一次 `RgbToNv12` 转换并复制到该命令槽的主机缓冲，等槽位轮回再读取，渲染线程不等待 GPU；回读仅在录制开启时存在。时间戳按送显时刻（VFR），声音取 PipeWire 播放前（音量/静音之前）的 PCM 并按到达扬声器的时刻放置，空隙补静音、重叠丢弃，AAC 48 kHz；分片 MP4，尺寸变化另起 `-2` 文件；视频队列 4 帧、音频 2 秒，均有界，满则计数跳过。编码器共用新的 `media/VideoEncoder`（导出同样改用它，结果与改前一致）。
+- 虚拟摄像机（`VirtualCameraOutput`）：送显画面按 1080 高、原宽高比转 NV12 写入 v4l2loopback 设备，最新帧优先；需用户自行加载模块。
+- 循环播放修复：FFmpeg 8 的 libopenh264 在文件结束冲刷后 `avcodec_flush_buffers` 不能恢复，跳回开头后直到下一个 IDR 都拒收数据包（每次循环约 1.5 秒只出 15 帧/秒）。现对已冲刷到结尾的解码器重新打开上下文，循环首帧标记为不连续并重新锚定时钟。
+- 新增 `--probe`（流、包数、时间范围、解码后音频电平），用于在没有 ffprobe 的机器上检查导出和录制文件。
+
+验证（本机）：`--selftest --validation` 在 RADV 与 lavapipe 上入口 6/6、效果 20/20（新增 LUT 恒等、红蓝互换、缺失文件被忽略），验证层零消息；`--lut` 导出清单 SHA-256 与 `sha256sum` 一致。无头 KWin 中录制 1280×720：av1_vaapi 300/300 帧、跳过 0，AAC 解码 RMS −18.6 dBFS（源 −18.4，以音量 0 播放，证明取样在音量之前）；libsvtav1 实时预设跳过 0；全部效果＋LUT＋录制＋截图验证层零消息。循环播放修复后每次回绕保持 60 帧/秒。导出重构后 av1_vaapi 88 fps、libsvtav1 75 fps、libopenh264 52 fps 正常完成。
+
+美颜（用户本轮同意下载两个模型）：下载 YuNet `face_detection_yunet_2023mar.onnx`、`2026may`（OpenCV Zoo `47534e27`）与 MediaPipe v0.8.9 `face_landmark.tflite` 到 `deps/models`（已忽略），SHA-256 与 THIRD_PARTY_NOTICES 记录一致。新增 `linux/beauty/`：`YuNetVk`、`FaceMeshVk`（规划代码逐字复制自 `src/beauty/*Gpu.cpp`，ONNX/TFLite 读取器共用）、`FaceTrackerVk`，以及效果链中的美颜阶段（`BeautyPass` 移植：区域缓冲、间接派发、统计/模糊/应用）。`ComputePass` 增加存储缓冲绑定与 `dispatchIndirect`。自检用同一模型文件的 CPU 计算作参照：YuNet 输入准备逐值一致，三个输出头最大相对误差 4.5e-6；人脸网格两张裁剪的 1404 个关键点与人脸标志最大相对误差 1.7e-5；无人脸帧输出逐位不变；“全部皮肤”磨皮把噪声方差 2.8e-4 降到 1.5e-6；RADV 与 lavapipe 均通过、验证层零消息。无头 KWin 中美颜＋SMAA 播放 60 帧/秒，导出 75 fps。本机没有含人脸的图片（未使用用户个人截图），真实人脸上的检测、跟踪与遮罩效果未验证。
+
+未验证/未移植：虚拟摄像机写入路径（本机未安装 v4l2loopback，只验证了“无设备”提示）；录制中途改变窗口尺寸、扬声器处的音画偏差和长时间录制；HDR 输出（本机显示器报告 HDR incapable）；实时翻译（需 sherpa-onnx Linux 库与模型）、补帧（各后端为 Windows 专有，HUD/字幕保护只服务于补帧）、厂商 AI 降噪/超分、Moonlight/PS5/Xbox。
+
+## 2026-12-02 Linux 原生版：Vulkan 播放器、效果链、音频、界面、导出、硬解与采集
+
+在 openSUSE Tumbleweed（KDE Wayland，RX 7700/RADV，Mesa 26.2.8，Qt 6.12.1，FFmpeg 8）进行 Linux 移植。Windows 构建不变：根 `CMakeLists.txt` 只在非 Windows 分支进入 `linux/`；`FramePacket.h` 中与平台无关的部分移到新的 `FrameDescription.h`（逐行核对为纯移动），`ColorMetadata.h`、`DolbyVisionP5.h`、`HdrToneMap.h` 仅在非 Windows 改为包含该头。Windows 构建未在本机编译，需由 windows-build CI 确认。HLSL 原样由官方 DXC v1.9.2609 Linux 版编译为 SPIR-V（`deps/dxc`，已忽略）。
+
+新增 `linux/`：
+- Vulkan 上下文（时间线信号量、命令槽环、每槽上传环）、SPIR-V 反射与通用计算 pass，沿用 D3D12 根签名的 b/t/u/s 寄存器约定。
+- FFmpeg 解码（VA-API 硬解，失败回退软件）、YUV 入口（`YuvToLinearRgb.hlsl`，常量与 EnhanceGraph 同序）。
+- 效果链（`linux/engine/EffectChain`）：视频降噪 `VideoDenoise`、调色 `ColorGradePass`（含纹理/清晰度/去朦胧 `ColorDetail*`）、抗锯齿 FXAA/SMAA（含 T2x/4x）/MLAA、NIS 放大锐化。着色器、常量布局、档位阈值与 Windows 相同；设置结构直接复用 `engine/*Settings.h` 与 `ColorGradeTables.cpp`、`SmaaLookupTables.cpp`。LUT 文件尚未在 Linux 加载（其余调色照常，日志说明）。
+- PipeWire 音频输出，音频为主时钟；独立解复用线程，有界队列（350 ms）。
+- Qt Quick 界面：Qt Quick 使用 Veyra 的 VkDevice（`QQuickGraphicsDevice::fromDeviceObjects`，basic 渲染循环），每帧把入口/效果/sRGB 编码命令录入 Qt Quick 自身的帧命令缓冲，场景当作纹理采样；控制条、效果面板、打开/拖放、采集设备、导出均在同一场景，Wayland 与 X11 都无需子窗口。设置保存在 `~/.config/Veyra/veyra-linux.conf`。
+- 导出（`--export` 与界面）：解码→效果→`ScaleBlit` sRGB 编码→`RgbToNv12`→回读（仅导出路径）→编码器，音频流复制，3 帧在途。编码器顺序 av1_vaapi（仅 16 对齐尺寸）、libsvtav1、libopenh264、libvpx-vp9、ffv1。
+- 原生 V4L2 采集（mmap，NV12/YUYV/MJPEG，按驱动色彩信息），实时模式只显示最新帧、队列满丢最旧。
+
+验证（本机）：
+- `--selftest --validation`：入口 6/6（最大误差 4.9e-4）＋效果 17/17（曝光 +1 档精确 ×2、平坦画面在降噪/各 AA/细节/NIS 下不变、对比度单调、降噪降低方差、AA 只改边缘附近、NIS 尺寸），RADV 与 lavapipe 均通过，验证层零消息。
+- 在私有 D-Bus 会话中的无头 `kwin_wayland --virtual` 内运行窗口版：全部效果＋起播跳转，验证层零消息，稳态 60 帧/秒；`--grab` 截图确认画面、控制条、面板与颜色。
+- 导出 promo 1080p60：av1_vaapi 86 fps、libopenh264 720p+NIS 71.5 fps、libsvtav1 75 fps；未加效果的导出与源亮度 PSNR 44.3 dB、平均 Y 84.93→85.03，无范围/矩阵偏移。实测 av1_vaapi 在 1920×1080 写出 1920×1082 码流（dav1d 同样解出 1082 行），16 对齐尺寸正确，因此自动模式只在 16 对齐时使用。
+- VA-API AV1 硬解 255 fps（下载后上传 0.13 ms/帧），dav1d 约 370 fps；硬解帧按解码器尺寸裁切。
+
+更正：此前记录的「FIFO 约 20 帧/秒、acquire 阻塞约 50 ms」是在显示器处于 DPMS 关闭时测得（`kscreen-doctor --dpms show` 为 off），合成器不发帧回调；不能当作前台窗口的节拍结论。当前窗口由 Qt Quick 送显，前台真实屏幕的节拍尚未测。
+
+未验证/未移植：NVIDIA、Intel 显卡与 X11；真实 HDR 片源与 HDR 输出；4K 与长时间播放；V4L2 实际采集流（本机 `/dev/video0` 为 USB 采集卡，按规则未占用，只做了能力查询）；AI 降噪/超分（NGX/AMD/Intel）、补帧、Moonlight/PS5/Xbox、字幕与 HUD 保护（LUT、实时录制、虚拟摄像机见上一条补充）。openSUSE 的 FFmpeg 不含 H.264/HEVC 原生解码器，因此这两种格式无法硬解，且 H.264 走单线程 libopenh264。详见 [LINUX.md](LINUX.md)。
+
 ## 2026-11-28 Veyra 2.2.2 正式构建与发布
 
 合入 Y210／P210 `0103cec1` 和实时翻译下载备用线路 `52481824`。应用与源码标签对应产品提交 `52481824847b6ad20c9872af1fa3575ff8b74141`。复用 2.2.2 构建目录，以 `tmp/codex-release-2.2.2-20261128/build-local.py --ffmpeg-9.0.2` 并发 2 构建 13 个目标，保留正式更新公钥及已审查供应商运行组件。

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Veyra
+GenericName=Video Player
+Comment=Video player with GPU enhancement (Vulkan)
+Exec=veyra %f
+Icon=io.github.veyra.Veyra
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/x-m4v;video/ogg;
+Keywords=video;player;hdr;upscale;
