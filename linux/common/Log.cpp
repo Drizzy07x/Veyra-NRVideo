@@ -55,6 +55,7 @@ bool openFile(const std::string& path)
         std::fprintf(stderr, "[log] cannot open %s\n", path.c_str());
         return false;
     }
+    std::setvbuf(file, nullptr, _IOLBF, 0);   // whole lines reach the file (crashes keep the lead-up)
     std::lock_guard lock(g_mutex);
     if (g_file) std::fclose(g_file);
     g_file = file;

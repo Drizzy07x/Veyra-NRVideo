@@ -287,7 +287,7 @@ Effect flags for one run (stored settings untouched): `--no-effects`,
 `--nis [sharpness]`, `--lut <file.cube|name> [strength]`, `--beauty [restore]`. Recording / camera:
 `--record <dir>`, `--record-encoder <name>`, `--virtual-camera [/dev/videoN]`.
 Other options: `--fullscreen`, `--loop`, `--start <sec>`,
-`--volume <0-150>`, `--no-audio`, `--no-vsync`, `--vsync`, `--panel`, `--no-ui`,
+`--volume <0-150>`, `--no-audio`, `--no-vsync`, `--vsync`, `--panel`, `--` (end of options), `--no-ui`,
 `--validation`, `--log <file>`, `--verbose`; `veyra --help` lists all.
 Capture options: `/dev/video0?width=1920&height=1080&fps=60&format=nv12`.
 

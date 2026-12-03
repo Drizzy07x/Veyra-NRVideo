@@ -75,6 +75,17 @@ std::string fourcc(uint32_t f)
     return s;
 }
 
+// A positive number from the capture spec; 0 when missing or malformed (never throws: the spec
+// is parsed again on every stream restart, on the decode thread).
+double queryNumber(const std::map<std::string, std::string>& query, const char* key)
+{
+    const auto it = query.find(key);
+    if (it == query.end()) return 0;
+    char* end = nullptr;
+    const double v = std::strtod(it->second.c_str(), &end);
+    return end != it->second.c_str() && *end == '\0' && v > 0 && v < 100000 ? v : 0;
+}
+
 std::map<std::string, std::string> parseQuery(const std::string& spec, std::string& path)
 {
     std::map<std::string, std::string> q;
@@ -227,8 +238,8 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     xioctl(fd_, VIDIOC_G_FMT, &fmt);
     fmt.fmt.pix.pixelformat = chosen;
-    if (auto it = query.find("width"); it != query.end()) fmt.fmt.pix.width = uint32_t(std::stoul(it->second));
-    if (auto it = query.find("height"); it != query.end()) fmt.fmt.pix.height = uint32_t(std::stoul(it->second));
+    if (const double w = queryNumber(query, "width"); w >= 1) fmt.fmt.pix.width = uint32_t(w);
+    if (const double h = queryNumber(query, "height"); h >= 1) fmt.fmt.pix.height = uint32_t(h);
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (xioctl(fd_, VIDIOC_S_FMT, &fmt) != 0 || fmt.fmt.pix.pixelformat != chosen) {
         error = std::format("{}: VIDIOC_S_FMT {} failed: {}", path, fourcc(chosen), std::strerror(errno));
@@ -246,8 +257,8 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
 
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (auto it = query.find("fps"); it != query.end()) {
-        parm.parm.capture.timeperframe = {1000, uint32_t(std::stod(it->second) * 1000)};
+    if (const double fps = queryNumber(query, "fps"); fps > 0) {
+        parm.parm.capture.timeperframe = {1000, uint32_t(fps * 1000)};
         xioctl(fd_, VIDIOC_S_PARM, &parm);
     }
     if (xioctl(fd_, VIDIOC_G_PARM, &parm) == 0 && parm.parm.capture.timeperframe.numerator)
@@ -293,7 +304,8 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
     }
     if (pixelFormat_ != V4L2_PIX_FMT_MJPEG) {
         poolStride_ = int((width_ + 63) & ~63u);
-        pool_ = av_buffer_pool_init(size_t(poolStride_) * (height_ + height_ / 2) + 64, nullptr);
+        // NV12 has (height + 1) / 2 chroma rows (an odd height keeps the last row's chroma).
+        pool_ = av_buffer_pool_init(size_t(poolStride_) * (height_ + (height_ + 1) / 2) + 64, nullptr);
     }
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd_, VIDIOC_STREAMON, &type) != 0) {
@@ -323,17 +335,29 @@ V4l2Capture::Result V4l2Capture::read(AVFrame*& out, double& seconds, int timeou
         log::error(kComponent, std::string("VIDIOC_DQBUF: ") + std::strerror(errno));
         return Result::Error;
     }
+    if (b.index >= buffers_.size()) return Result::Timeout;   // not one of ours: never index it
     seconds = double(b.timestamp.tv_sec) + double(b.timestamp.tv_usec) * 1e-6;
     const auto* data = static_cast<const uint8_t*>(buffers_[b.index].data);
+    // The mapping must hold a whole picture of the negotiated layout before it is read.
+    const size_t rowBytes = bytesPerLine_ ? bytesPerLine_ : pixelFormat_ == V4L2_PIX_FMT_YUYV ? size_t(width_) * 2 : width_;
+    const size_t needed = pixelFormat_ == V4L2_PIX_FMT_MJPEG ? 0
+        : pixelFormat_ == V4L2_PIX_FMT_NV12 ? rowBytes * (height_ + (height_ + 1) / 2) : rowBytes * height_;
+    if (buffers_[b.index].length < needed) {
+        xioctl(fd_, VIDIOC_QBUF, &b);
+        log::warn(kComponent, std::format("buffer of {} bytes is smaller than a {}x{} picture; dropped",
+            buffers_[b.index].length, width_, height_));
+        return Result::Timeout;
+    }
     AVFrame* f = av_frame_alloc();
     bool ok = true;
     if (b.flags & V4L2_BUF_FLAG_ERROR) {
         log::warn(kComponent, "driver marked a buffer corrupt; dropped");
         ok = false;
     } else if (pixelFormat_ == V4L2_PIX_FMT_MJPEG) {
-        av_new_packet(packet_, int(b.bytesused));
-        std::memcpy(packet_->data, data, b.bytesused);
-        ok = avcodec_send_packet(mjpeg_, packet_) >= 0 && avcodec_receive_frame(mjpeg_, f) >= 0;
+        const uint32_t used = std::min<uint32_t>(b.bytesused, uint32_t(buffers_[b.index].length));
+        ok = av_new_packet(packet_, int(used)) >= 0;
+        if (ok) std::memcpy(packet_->data, data, used);
+        ok = ok && avcodec_send_packet(mjpeg_, packet_) >= 0 && avcodec_receive_frame(mjpeg_, f) >= 0;
         av_packet_unref(packet_);
     } else {
         // YUYV becomes NV12 here, in one pass over the driver's buffer (no copy + swscale on the
@@ -354,7 +378,7 @@ V4l2Capture::Result V4l2Capture::read(AVFrame*& out, double& seconds, int timeou
             const uint32_t stride = bytesPerLine_ ? bytesPerLine_ : width_;
             for (uint32_t y = 0; y < height_; ++y) std::memcpy(f->data[0] + size_t(y) * f->linesize[0], data + size_t(y) * stride, width_);
             const uint8_t* uv = data + size_t(stride) * height_;
-            for (uint32_t y = 0; y < height_ / 2; ++y) std::memcpy(f->data[1] + size_t(y) * f->linesize[1], uv + size_t(y) * stride, width_);
+            for (uint32_t y = 0; y < (height_ + 1) / 2; ++y) std::memcpy(f->data[1] + size_t(y) * f->linesize[1], uv + size_t(y) * stride, width_);
         } else if (ok) {
             const uint32_t stride = bytesPerLine_ ? bytesPerLine_ : width_ * 2;
             yuyvToNv12(data, stride, width_, height_, f->data[0], f->linesize[0], f->data[1], f->linesize[1]);

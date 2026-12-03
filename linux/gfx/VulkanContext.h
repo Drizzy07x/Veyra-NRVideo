@@ -160,6 +160,10 @@ public:
     // An empty graphics-queue submission that signals the graphics timeline once every command
     // submitted before it completed (e.g. Qt Quick's frame, which Veyra does not submit).
     bool signalGraphics(uint64_t& signalled);
+    // An empty graphics-queue submission that waits for the async timeline to reach `value`:
+    // the memory dependency that makes async compute results visible to graphics work
+    // submitted after it (a host-observed counter alone does not).
+    bool waitAsyncOnGraphics(uint64_t value);
 
 private:
     struct Slot {

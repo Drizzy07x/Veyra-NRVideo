@@ -76,7 +76,18 @@ bool VirtualCameraOutput::start(const VirtualCameraOptions& options, std::string
         return false;
     }
     if (armed_) return true;
+    // After a failure (armed_ cleared by fail()) the writer may still wait and the device is
+    // still open: stop the thread and close the old handle before opening a new one.
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    wake_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
     options_ = options;
     if (options_.device.empty()) {
         const auto devices = listLoopbackDevices();

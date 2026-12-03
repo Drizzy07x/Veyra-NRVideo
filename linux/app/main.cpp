@@ -63,6 +63,7 @@ void usage()
         "  --start <sec>         start playback at this position\n"
         "  --validation          enable VK_LAYER_KHRONOS_validation\n"
         "  --log <path>          also write the log to a file\n"
+        "  --                    end of options (the next argument is the input, even if it starts with -)\n"
         "  --verbose             trace-level log lines\n"
         "  --panel               start with the effects panel open (Tab toggles)\n"
         "  capture: /dev/videoN[?width=1920&height=1080&fps=60&format=nv12|yuyv|mjpeg]\n"
@@ -70,7 +71,7 @@ void usage()
         "  --encoder <name>      av1_vaapi, libsvtav1, libopenh264, libvpx-vp9, ffv1 (default: first that works)\n"
         "  --quality <q>         encoder CRF / QP (default per encoder)\n"
         "  --size <WxH>          export size (NIS scales when --nis is on, else bilinear)\n"
-        "  --fg <2|3>            frame generation (RIFE): 2 or 3 pictures per source frame (export and\n"
+        "  --fg <1|2|3>          frame generation (RIFE): 2 or 3 pictures per source frame, 1 off (export and\n"
         "                        file playback; G cycles off/2X/3X while playing)\n"
         "  --fg-model <file>     RIFE model (default rife_v4.26.onnx for 2X, rife_v4.22_lite.onnx for 3X)\n"
         "  --fg-scale <1|0.5|0.25> RIFE flow scale (export default 1; playback: 0.5 above 720 lines)\n"
@@ -143,8 +144,25 @@ int main(int argc, char** argv)
     unsigned exportW = 0, exportH = 0;
     double grabAt = 0;
     std::vector<std::function<void(engine::EffectSettings&)>> overrides;
+    bool fgGiven = false, fgScaleGiven = false, endOfOptions = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        // An optional number after an option: only a whole number in range, so a file name
+        // that starts with a digit (2024-trip.mkv) stays the input.
+        auto optionalNumber = [&](float lo, float hi, float& out) {
+            if (i + 1 >= argc) return;
+            char* end = nullptr;
+            const float v = std::strtof(argv[i + 1], &end);
+            if (end == argv[i + 1] || *end != '\0' || !(v >= lo && v <= hi)) return;
+            out = v;
+            ++i;
+        };
+        if (endOfOptions) {
+            if (options.path.empty()) options.path = a;
+            else if (bench) benchFrames = std::strtoull(a.c_str(), nullptr, 10);
+            continue;
+        }
+        if (a == "--") { endOfOptions = true; continue; }
         auto value = [&]() -> std::string {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(64); }
             return argv[++i];
@@ -183,12 +201,14 @@ int main(int argc, char** argv)
         else if (a == "--encoder") exportEncoder = value();
         else if (a == "--fg") {
             fgMultiplier = uint32_t(std::atoi(value().c_str()));
-            if (fgMultiplier < 1 || fgMultiplier > 3) { std::fprintf(stderr, "--fg wants 2 or 3\n"); return 64; }
+            if (fgMultiplier < 1 || fgMultiplier > 3) { std::fprintf(stderr, "--fg wants 1 (off), 2 or 3\n"); return 64; }
+            fgGiven = true;
         }
         else if (a == "--fg-model") fgModel = value();
         else if (a == "--fg-scale") {
             fgScale = float(std::atof(value().c_str()));
             if (fgScale != 1.0f && fgScale != 0.5f && fgScale != 0.25f) { std::fprintf(stderr, "--fg-scale wants 1, 0.5 or 0.25\n"); return 64; }
+            fgScaleGiven = true;
         }
         else if (a == "--quality") exportQuality = std::atoi(value().c_str());
         else if (a == "--size") {
@@ -223,7 +243,7 @@ int main(int argc, char** argv)
         else if (a == "--lut") {
             std::string lut = value();
             float strength = 100;
-            if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) strength = float(std::atof(argv[++i]));
+            optionalNumber(0.0f, 100.0f, strength);
             std::error_code ec;
             if (std::filesystem::is_regular_file(lut, ec)) {
                 std::wstring name;
@@ -258,7 +278,7 @@ int main(int argc, char** argv)
         }
         else if (a == "--nis") {
             float sharp = 0.25f;
-            if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) sharp = float(std::atof(argv[++i]));
+            optionalNumber(0.0f, 1.0f, sharp);
             persist = false;
             overrides.push_back([sharp](engine::EffectSettings& s) { s.upscaler = engine::Upscaler::Nis; s.nisSharpness = sharp; });
         }
@@ -270,10 +290,14 @@ int main(int argc, char** argv)
     options.shaderDir = shaderDir();
     options.fgMultiplier = fgMultiplier;
     options.fgScale = fgScale;
-    if (persist && fgMultiplier == 1 && fgScale == 0.0f) {
+    // Stored frame generation fills in what the command line did not give (per field, so
+    // --fg-scale alone keeps the stored multiplier and --fg 1 really turns it off). FG flags,
+    // like the effect flags, are for this run only: edits in it are not saved.
+    if (fgGiven || fgScaleGiven) persist = false;
+    if (exportPath.empty() || (!fgGiven && !fgScaleGiven && persist)) {
         const auto stored = app::loadFgSettings();
-        options.fgMultiplier = stored.multiplier;
-        options.fgScale = stored.scale;
+        if (!fgGiven) options.fgMultiplier = stored.multiplier;
+        if (!fgScaleGiven) options.fgScale = stored.scale;
     }
     log::info("app", std::string("Veyra ") + VEYRA_DISPLAY_VERSION + " linux shaders=" + options.shaderDir);
 

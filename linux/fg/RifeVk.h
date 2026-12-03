@@ -70,6 +70,9 @@ public:
 
     // GPU timestamps around every step of the next record() calls (tests, --bench).
     void setProfiling(bool enabled);
+    // A recorded command buffer was dropped without submission: the next record() uploads the
+    // constants again (the upload it carried never ran).
+    void forgetUploads();
     // After the profiled submission completed: time per step kind, and the total.
     bool readTimings(std::vector<StepTiming>& kinds, double& totalMs);
     // Same submission: milliseconds per plan step (plan().steps order).

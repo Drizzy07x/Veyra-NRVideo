@@ -10,6 +10,7 @@
 
 #include "engine/EffectSettings.h"
 
+#include <chrono>
 #include <QObject>
 #include <QTimer>
 #include <QUrl>
@@ -142,6 +143,7 @@ private:
     // org.freedesktop.ScreenSaver inhibition while something plays (capture gameplay gives the
     // desktop no input, so it would blank the screen); 0 = not held.
     uint32_t inhibitCookie_ = 0;
+    std::chrono::steady_clock::time_point inhibitRetry_{};
     void updateInhibit();
     QTimer hide_;
     int revision_ = 0;
