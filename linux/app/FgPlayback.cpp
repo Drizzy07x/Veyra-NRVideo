@@ -275,9 +275,11 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
                 if (mediaNow + wallSeconds > due) {
                     // Rejected jobs give no timings, so an estimate taken while the GPU was idle and
                     // clocked down would never be corrected (nothing runs, the clocks stay down):
-                    // lower it a little on every rejection until a job fits and is measured again.
-                    if (due > mediaNow) factor_ = std::max(0.3, factor_ * 0.95);
-                    if (++rejectStreak_ == 30)
+                    // lower it until a job fits and is measured again.
+                    // Only after a streak (about half a second with nothing admitted): lowering it
+                    // on every rejection admits jobs that then finish late and are thrown away.
+                    if (++rejectStreak_ >= 30 && due > mediaNow) factor_ = std::max(0.3, factor_ * 0.95);
+                    if (rejectStreak_ == 30)
                         log::warn(kComponent, std::format("pictures rejected as late: {:.1f} ms needed, {:.1f} ms left",
                             wallSeconds * 1000.0, (due - mediaNow) * 1000.0));
                     dropEntry(job.entry);
