@@ -105,6 +105,8 @@ struct RifeNet::Impl {
     // Conv variants (shaders/RifeNetConv.hlsl defines) and the sub-pixel deconvolution.
     enum ConvVariant { Plain, PlainOct4, Split4, Split16, Deconv2x, Deconv2xOct4, VariantCount };
     gfx::ComputePass convs[VariantCount];
+    // Register-blocked 3x3 convolutions: [stride 1/2][px 2/4][split 1/4/16].
+    gfx::ComputePass conv3[2][2][3];
     gfx::ComputePass eltwise, resize, grid;
     // Cooperative-matrix convolution (shaders/RifeNetConvCoop.hlsl) and its fp16 weight blocks.
     gfx::ComputePass coopConv;
@@ -112,6 +114,8 @@ struct RifeNet::Impl {
     std::vector<uint16_t> halfWeights;
     std::vector<uint32_t> coopOffset;   // per step: fp16 block offset, or kNoCoop
     static constexpr uint32_t kNoCoop = 0xffffffffu;
+    uint64_t splitBelow = 256;          // blocked 3x3: split the channels below this many workgroups
+    uint32_t forcedPx = 0;              // VEYRA_FG_PX: 1 = plain kernels, 2 / 4 = blocked (tuning)
     bool ok = false;
     VkQueryPool queries = VK_NULL_HANDLE;
     uint32_t queryCount = 0;
@@ -149,6 +153,14 @@ struct RifeNet::Impl {
             "RifeNetDeconv2x", "RifeNetDeconv2xOct4"};
         for (int v = 0; v < VariantCount; ++v)
             if (!convs[v].create(*context, (dir / (std::string(convFiles[v]) + ".spv")).string(), error)) return false;
+        for (int st = 0; st < 2; ++st)
+            for (int px = 0; px < 2; ++px)
+                for (int sp = 0; sp < 3; ++sp) {
+                    const std::string name = std::format("RifeNetConv3s{}p{}{}.spv", st + 1, px ? 4 : 2, sp == 0 ? "" : sp == 1 ? "k4" : "k16");
+                    if (!conv3[st][px][sp].create(*context, (dir / name).string(), error)) return false;
+                }
+        if (const char* v = std::getenv("VEYRA_FG_PX")) forcedPx = uint32_t(std::atoi(v));
+        if (const char* v = std::getenv("VEYRA_FG_SPLIT_BELOW")) splitBelow = uint64_t(std::atoll(v));
         if (!eltwise.create(*context, (dir / "RifeNetEltwise.spv").string(), error) ||
             !resize.create(*context, (dir / "RifeNetResize.spv").string(), error) ||
             !grid.create(*context, (dir / "RifeNetGridSample.spv").string(), error))
@@ -216,6 +228,7 @@ struct RifeNet::Impl {
         if (!context) return;
         context->waitIdle();
         for (auto& c : convs) c.destroy();
+        for (auto& a : conv3) for (auto& b : a) for (auto& c : b) c.destroy();
         coopConv.destroy();
         context->destroyBuffer(weightsH);
         context->destroyBuffer(stagingH);
@@ -287,6 +300,17 @@ struct RifeNet::Impl {
                 return coopConv.dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
             }
             const uint64_t batchGroups = uint64_t(s.out.dims[0]) * c.ocGroups;
+            const uint32_t px = forcedPx ? forcedPx : blockedPixels(s, pixels, batchGroups);
+            if (s.op == StepOp::Conv && s.kernel == 3 && s.pad == 1 && (s.stride == 1 || s.stride == 2) && c.outChannels > 4 &&
+                (px == 2 || px == 4)) {
+                const uint64_t cells = uint64_t(c.outH) * ((c.outW + px - 1) / px);
+                const int sp = (cells + 63) / 64 * batchGroups >= splitBelow ? 0 : cells >= 4096 ? 1 : 2;
+                const uint32_t perGroup = sp == 2 ? 16 : 64;
+                uint32_t gx = 0, gy = 0;
+                splitGroups((cells + perGroup - 1) / perGroup, gx, gy);
+                c.groupsX = gx;
+                return conv3[s.stride - 1][px == 4][sp].dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
+            }
             ConvVariant variant = c.outChannels <= 4 ? PlainOct4 : Plain;
             uint32_t perGroup = 64;
             uint64_t cells = pixels;
@@ -368,6 +392,16 @@ struct RifeNet::Impl {
         }
         }
         return false;
+    }
+
+    // Pixels per thread for a 3x3 convolution (1 = the plain kernels). Measured on an RX 7700 at
+    // 1920x1088 (rife_v4.26): 2 wins almost everywhere (convolutions 15.8 -> 10.3 ms); 4 adds a
+    // little on large stride-1 layers; inputs of a few channels gain nothing.
+    static uint32_t blockedPixels(const PlanStep& s, uint64_t pixels, uint64_t batchGroups)
+    {
+        if (s.source.dims[1] < 8) return 1;
+        if (s.stride == 1 && pixels >= 32768 && (pixels / 4 + 63) / 64 * batchGroups >= 256) return 4;
+        return 2;
     }
 
     bool record(const gfx::CommandFrame& frame, size_t begin, size_t end)
