@@ -172,6 +172,27 @@ Item {
                     color: root.t3; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true
                 }
 
+                SectionTitle { text: qsTr("Frame generation (RIFE)") }
+                ChoiceRow {
+                    model: [qsTr("Off"), "2X", "3X"]
+                    key: "fg.mode"
+                }
+                Text {
+                    visible: { veyra.effectsRevision; return veyra.effect("fg.mode") > 0 }
+                    text: qsTr("Flow resolution")
+                    color: root.t2; font.pixelSize: 11; Layout.fillWidth: true
+                }
+                ChoiceRow {
+                    visible: { veyra.effectsRevision; return veyra.effect("fg.mode") > 0 }
+                    model: [qsTr("Auto"), qsTr("Full"), "1/2", "1/4"]
+                    key: "fg.scale"
+                }
+                Text {
+                    text: veyra.frameGenerationStatus
+                    visible: text !== ""
+                    color: root.t3; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true
+                }
+
                 Section { title: qsTr("Video denoise"); key: "denoise.enabled" }
                 EffectSlider { label: qsTr("Luma"); key: "denoise.luma"; from: 0; to: 1; step: 0.01 }
                 EffectSlider { label: qsTr("Chroma"); key: "denoise.chroma"; from: 0; to: 1; step: 0.01 }

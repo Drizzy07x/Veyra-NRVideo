@@ -494,6 +494,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             const auto& st = fg_.stats();
             const double generated = double(st.generated - fgGeneratedSeen_) / windowSeconds;
             statsLine_ += std::format(" · FG {}X {:.1f} generated/s, {} late", fg_.multiplier(), generated, st.late);
+            fgRate_ = std::format("{:.0f} generated/s, {} late", generated, st.late - fgLateSeen_);
             log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total)", fg_.multiplier(), generated, st.late));
             fgGeneratedSeen_ = st.generated;
             fgLateSeen_ = st.late;
@@ -615,6 +616,13 @@ void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
 
 bool PlaybackEngine::setFrameGeneration(uint32_t multiplier, std::string& error)
 {
+    fgNotice_.clear();
+    fgRate_.clear();
+    struct Notice {
+        std::string& target;
+        std::string& error;
+        ~Notice() { if (!error.empty()) target = error; }
+    } notice{fgNotice_, error};
     if (multiplier > 1 && decoder_.info().live) {
         error = "frame generation needs a file: a live source has no frames ahead of the shown one";
         return false;
@@ -626,6 +634,25 @@ bool PlaybackEngine::setFrameGeneration(uint32_t multiplier, std::string& error)
     displayDirty_ = true;
     requestRender();
     return true;
+}
+
+void PlaybackEngine::setFrameGenerationScale(float scale)
+{
+    options_.fgScale = scale;
+    fg_.setScale(scale);
+    displayDirty_ = true;
+    requestRender();
+}
+
+std::string PlaybackEngine::frameGenerationStatus() const
+{
+    if (!fg_.enabled()) return fgNotice_;
+    std::string text = std::format("{}X", fg_.multiplier());
+    const std::string model = fg_.modelName();
+    if (!model.empty()) text += " · " + model;
+    if (!fgRate_.empty()) text += " · " + fgRate_;
+    if (!fgNotice_.empty()) text += " · " + fgNotice_;
+    return text;
 }
 
 void PlaybackEngine::setRefreshRate(double hz)
@@ -709,6 +736,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
                 std::string ignored;
                 fg_.setMultiplier(1, ignored);
                 options_.fgMultiplier = 1;
+                fgNotice_ = "off: " + error;
             }
         }
     }
@@ -717,6 +745,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
         std::string ignored;
         fg_.setMultiplier(1, ignored);
         options_.fgMultiplier = 1;
+        fgNotice_ = "off: network recording failed";
     }
     double pts = 0;
     gfx::Image* picture = nullptr;

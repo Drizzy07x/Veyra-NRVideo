@@ -91,6 +91,11 @@ public:
     // Frame generation (RIFE) for file playback: 1 = off, 2 or 3. Live sources keep 1.
     bool setFrameGeneration(uint32_t multiplier, std::string& error);
     uint32_t frameGeneration() const { return fg_.multiplier(); }
+    // RIFE flow scale for playback: 0 = automatic (0.5 above 720 lines), 1, 0.5, 0.25.
+    void setFrameGenerationScale(float scale);
+    float frameGenerationScale() const { return options_.fgScale; }
+    // One line for the panel: model, scale and rate, or why it is off.
+    std::string frameGenerationStatus() const;
     // Display refresh rate: sizes the per-frame GPU budget of frame generation.
     void setRefreshRate(double hz);
 
@@ -200,6 +205,7 @@ private:
     FgPlayback fg_;
     bool fgNeedsRecord_ = false;
     uint64_t fgGeneratedSeen_ = 0, fgLateSeen_ = 0;
+    std::string fgRate_, fgNotice_;   // panel status
 
     // Stats (once per second).
     uint64_t shown_ = 0, dropped_ = 0, presents_ = 0;

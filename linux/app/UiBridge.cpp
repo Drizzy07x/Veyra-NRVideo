@@ -177,6 +177,8 @@ void UiBridge::exportTo(const QUrl& url)
     e.output = (url.isLocalFile() ? url.toLocalFile() : url.toString()).toStdString();
     e.shaderDir = shaderDir_;
     e.effects = player_.effects();
+    e.fgMultiplier = player_.frameGeneration();
+    e.fgScale = player_.frameGenerationScale() > 0 ? player_.frameGenerationScale() : 1.0f;
     exportCancel_ = false;
     e.cancel = &exportCancel_;
     // Progress arrives on the export thread; hop to the GUI thread.
@@ -338,6 +340,10 @@ bool UiBridge::key(int key)
         toggleVirtualCamera();
         return true;
     }
+    if (key == Qt::Key_G) { // frame generation off -> 2X -> 3X, stored like the panel's choice
+        setEffect("fg.mode", (effect("fg.mode").toInt() + 1) % 3);
+        return true;
+    }
     if (key == Qt::Key_Escape) {
         if (fullscreen()) toggleFullscreen();
         else quit();
@@ -350,8 +356,16 @@ bool UiBridge::key(int key)
     return handled;
 }
 
+QString UiBridge::frameGenerationStatus() const { return QString::fromStdString(player_.frameGenerationStatus()); }
+
 QVariant UiBridge::effect(const QString& key) const
 {
+    // Frame generation lives outside the effect settings (it is not part of the chain).
+    if (key == "fg.mode") return int(player_.frameGeneration()) - 1;   // 0 off, 1 2X, 2 3X
+    if (key == "fg.scale") {
+        const float s = player_.frameGenerationScale();
+        return s == 1.0f ? 1 : s == 0.5f ? 2 : s == 0.25f ? 3 : 0;      // 0 automatic
+    }
     const auto it = fields().find(key);
     if (it == fields().end()) {
         log::warn(kComponent, "unknown effect key " + key.toStdString());
@@ -362,6 +376,22 @@ QVariant UiBridge::effect(const QString& key) const
 
 bool UiBridge::setEffect(const QString& key, const QVariant& value)
 {
+    if (key == "fg.mode" || key == "fg.scale") {
+        bool ok = true;
+        if (key == "fg.mode") {
+            std::string error;
+            ok = player_.setFrameGeneration(uint32_t(std::clamp(value.toInt(), 0, 2) + 1), error);
+            if (!ok) log::warn(kComponent, "frame generation: " + error);
+        } else {
+            const float scales[4] = {0.0f, 1.0f, 0.5f, 0.25f};
+            player_.setFrameGenerationScale(scales[std::clamp(value.toInt(), 0, 3)]);
+        }
+        ++revision_;
+        if (persist_) saveFgSettings({player_.frameGeneration(), player_.frameGenerationScale()});
+        emit effectsChanged();
+        emit statusChanged();
+        return ok;
+    }
     const auto it = fields().find(key);
     if (it == fields().end()) return false;
     auto settings = player_.effects();

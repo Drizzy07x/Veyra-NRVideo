@@ -52,6 +52,7 @@ class UiBridge : public QObject {
     Q_PROPERTY(QString recordingDirectory READ recordingDirectory CONSTANT)
     Q_PROPERTY(QString beautyStatus READ beautyStatus NOTIFY statusChanged)
     Q_PROPERTY(bool virtualCamera READ virtualCamera NOTIFY statusChanged)
+    Q_PROPERTY(QString frameGenerationStatus READ frameGenerationStatus NOTIFY statusChanged)
     Q_PROPERTY(QString virtualCameraStatus READ virtualCameraStatus NOTIFY statusChanged)
 
 public:
@@ -109,6 +110,7 @@ public:
     QString exportStatus() const { return exportStatus_; }
     void setShaderDir(const std::string& dir) { shaderDir_ = dir; }
 
+    QString frameGenerationStatus() const;
     Q_INVOKABLE QVariant effect(const QString& key) const;
     Q_INVOKABLE bool setEffect(const QString& key, const QVariant& value);
     Q_INVOKABLE void resetColor();

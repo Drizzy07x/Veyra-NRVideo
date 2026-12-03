@@ -267,6 +267,11 @@ int main(int argc, char** argv)
     options.shaderDir = shaderDir();
     options.fgMultiplier = fgMultiplier;
     options.fgScale = fgScale;
+    if (persist && fgMultiplier == 1 && fgScale == 0.0f) {
+        const auto stored = app::loadFgSettings();
+        options.fgMultiplier = stored.multiplier;
+        options.fgScale = stored.scale;
+    }
     log::info("app", std::string("Veyra ") + VEYRA_DISPLAY_VERSION + " linux shaders=" + options.shaderDir);
 
     if (selftest) return app::runSelfTest(options.shaderDir, options.validation);
@@ -283,7 +288,7 @@ int main(int argc, char** argv)
         e.shaderDir = options.shaderDir;
         e.validation = options.validation;
         e.audio = options.audio;
-        e.fgMultiplier = fgMultiplier;
+        e.fgMultiplier = fgMultiplier;   // the command line only: stored playback choices do not apply to --export
         e.fgModel = fgModel;
         e.fgScale = fgScale > 0 ? fgScale : 1.0f;
         e.effects = noEffects ? engine::EffectSettings{} : app::loadEffectSettings();

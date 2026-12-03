@@ -11,4 +11,13 @@ namespace veyra::lnx::app {
 engine::EffectSettings loadEffectSettings();
 void saveEffectSettings(const engine::EffectSettings& settings);
 
+// Frame generation choice for playback (and the panel's export): multiplier 1 (off), 2 or 3;
+// scale 0 (automatic), 1, 0.5 or 0.25.
+struct FgSettings {
+    uint32_t multiplier = 1;
+    float scale = 0.0f;
+};
+FgSettings loadFgSettings();
+void saveFgSettings(const FgSettings& settings);
+
 } // namespace veyra::lnx::app
