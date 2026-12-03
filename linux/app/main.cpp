@@ -68,6 +68,8 @@ void usage()
         "  --encoder <name>      av1_vaapi, libsvtav1, libopenh264, libvpx-vp9, ffv1 (default: first that works)\n"
         "  --quality <q>         encoder CRF / QP (default per encoder)\n"
         "  --size <WxH>          export size (NIS scales when --nis is on, else bilinear)\n"
+        "  --fg <2|3>            frame generation (RIFE): 2 or 3 pictures per source frame\n"
+        "  --fg-model <file>     RIFE model (default rife_v4.26.onnx for 2X, rife_v4.22_lite.onnx for 3X)\n"
         "  --record <dir>        record the presented picture and sound into <dir> (R toggles)\n"
         "  --record-encoder <n>  av1_vaapi, libsvtav1, libopenh264, libvpx-vp9 (default: first that works)\n"
         "  --virtual-camera [dev] feed the presented picture to a v4l2loopback camera (V toggles)\n"
@@ -130,7 +132,8 @@ int main(int argc, char** argv)
     uint64_t benchFrames = 600;
     std::string logPath;
     bool noEffects = false, persist = true, noUi = false, openPanel = false, vsync = true;
-    std::string grabPath, exportPath, exportEncoder;
+    std::string grabPath, exportPath, exportEncoder, fgModel;
+    uint32_t fgMultiplier = 1;
     int exportQuality = -1;
     unsigned exportW = 0, exportH = 0;
     double grabAt = 0;
@@ -172,6 +175,11 @@ int main(int argc, char** argv)
         else if (a == "--panel") openPanel = true;
         else if (a == "--export") exportPath = value();
         else if (a == "--encoder") exportEncoder = value();
+        else if (a == "--fg") {
+            fgMultiplier = uint32_t(std::atoi(value().c_str()));
+            if (fgMultiplier < 1 || fgMultiplier > 3) { std::fprintf(stderr, "--fg wants 2 or 3\n"); return 64; }
+        }
+        else if (a == "--fg-model") fgModel = value();
         else if (a == "--quality") exportQuality = std::atoi(value().c_str());
         else if (a == "--size") {
             const std::string v = value();
@@ -266,6 +274,8 @@ int main(int argc, char** argv)
         e.shaderDir = options.shaderDir;
         e.validation = options.validation;
         e.audio = options.audio;
+        e.fgMultiplier = fgMultiplier;
+        e.fgModel = fgModel;
         e.effects = noEffects ? engine::EffectSettings{} : app::loadEffectSettings();
         for (auto& o : overrides) o(e.effects);
         std::string error;

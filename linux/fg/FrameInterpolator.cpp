@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "fg/FrameInterpolator.h"
+
+#include "common/Log.h"
+
+#include <cstring>
+#include <format>
+
+namespace veyra::lnx::fg {
+namespace {
+
+constexpr const char* kComponent = "fg";
+
+void bufferBarrier(VkCommandBuffer cmd)
+{
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+}
+
+uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+} // namespace
+
+bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::string& shaderDir, const InterpolatorConfig& config,
+    std::string& error)
+{
+    shutdown();
+    context_ = &context;
+    config_ = config;
+    if (config.width < 16 || config.height < 16) { error = "picture too small for frame generation"; return false; }
+    paddedW_ = (config.width + 63) / 64 * 64;
+    paddedH_ = (config.height + 63) / 64 * 64;
+    if (!net_.initialize(context, shaderDir, config.model, paddedH_, paddedW_, error)) return false;
+    const std::filesystem::path dir(shaderDir);
+    if (!pack_.create(context, (dir / "RifeFramePack.spv").string(), error) ||
+        !unpack_.create(context, (dir / "RifeFrameUnpack.spv").string(), error) ||
+        !shot_.create(context, (dir / "RifeShotChange.spv").string(), error)) {
+        shutdown();
+        return false;
+    }
+    const VkDeviceSize planeBytes = VkDeviceSize(paddedW_) * paddedH_ * 4 * 3;
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    // work: two 128x72 luma pictures + 32 block errors (RifeShotChange.hlsl); flags: cut, median, cut count.
+    if (!context.createBuffer(planeBytes, usage, false, planes_[0], "fg-planes-0") ||
+        !context.createBuffer(planeBytes, usage, false, planes_[1], "fg-planes-1") ||
+        !context.createBuffer((2 * 128 * 72 + 32) * 4, usage, false, work_, "fg-shot-work") ||
+        !context.createBuffer(32, usage, false, flags_, "fg-shot-flags")) {
+        error = "frame generation buffers";
+        shutdown();
+        return false;
+    }
+    frames_ = 0;
+    log::info(kComponent, std::format("{} ready for {}x{} (network {}x{})", net_.modelName(), config.width, config.height, paddedW_, paddedH_));
+    return true;
+}
+
+void FrameInterpolator::shutdown()
+{
+    if (!context_) return;
+    net_.shutdown();
+    pack_.destroy();
+    unpack_.destroy();
+    shot_.destroy();
+    for (auto* b : {&planes_[0], &planes_[1], &work_, &flags_}) context_->destroyBuffer(*b);
+    frames_ = 0;
+}
+
+bool FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& picture)
+{
+    if (!ready() || picture.width != config_.width || picture.height != config_.height) return false;
+    const uint32_t next = 1 - newest_;
+    const uint32_t c[4] = {config_.width, config_.height, paddedW_, paddedH_};
+    const gfx::PassResource rp[] = {gfx::PassResource::srv(0, picture.view), gfx::PassResource::uavBuffer(0, planes_[next].buffer)};
+    if (!pack_.dispatch(frame, rp, c, sizeof(c), (paddedW_ + 15) / 16, (paddedH_ + 15) / 16)) return false;
+    bufferBarrier(frame.cmd);
+    // Shot change between the previous and this picture: luma -> block matching -> median.
+    // Threshold 0.07: continuous pairs stay below 0.043, cuts reach 0.12-0.13 (RifeShotChange.hlsl).
+    const gfx::PassResource rs[] = {gfx::PassResource::uavBuffer(0, planes_[next].buffer), gfx::PassResource::uavBuffer(1, work_.buffer),
+        gfx::PassResource::uavBuffer(2, flags_.buffer)};
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        const uint32_t sc[8] = {config_.width, config_.height, paddedW_, paddedH_, mode, next, frames_ > 0 ? 1u : 0u, bits(config_.cutThreshold)};
+        if (!shot_.dispatch(frame, rs, sc, sizeof(sc), mode == 0 ? (128 * 72 + 255) / 256 : mode == 1 ? 32 : 1, 1, 1)) return false;
+        bufferBarrier(frame.cmd);
+    }
+    newest_ = next;
+    if (frames_ < 2) ++frames_;
+    return true;
+}
+
+bool FrameInterpolator::generate(const gfx::CommandFrame& frame, float t, gfx::Image& output)
+{
+    if (!ready() || !hasPair() || output.width != config_.width || output.height != config_.height) return false;
+    VkCommandBuffer cmd = frame.cmd;
+    // Network input [1, 7, H, W]: previous planes, newest planes, timestep plane.
+    const VkDeviceSize planeBytes = VkDeviceSize(paddedW_) * paddedH_ * 4;
+    const VkBufferCopy previous{0, 0, planeBytes * 3}, newest{0, planeBytes * 3, planeBytes * 3};
+    vkCmdCopyBuffer(cmd, planes_[1 - newest_].buffer, net_.inputBuffer(), 1, &previous);
+    vkCmdCopyBuffer(cmd, planes_[newest_].buffer, net_.inputBuffer(), 1, &newest);
+    vkCmdFillBuffer(cmd, net_.inputBuffer(), planeBytes * 6, planeBytes, bits(t));
+    bufferBarrier(cmd);
+    if (!net_.record(frame)) return false;
+    gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    const uint32_t c[4] = {config_.width, config_.height, paddedW_, paddedH_};
+    const gfx::PassResource ru[] = {gfx::PassResource::uavBuffer(0, net_.outputBuffer()), gfx::PassResource::uavBuffer(1, planes_[newest_].buffer),
+        gfx::PassResource::uavBuffer(2, flags_.buffer), gfx::PassResource::uav(3, output.view)};
+    if (!unpack_.dispatch(frame, ru, c, sizeof(c), (config_.width + 15) / 16, (config_.height + 15) / 16)) return false;
+    gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
+}
+
+} // namespace veyra::lnx::fg

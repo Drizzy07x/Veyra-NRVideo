@@ -5,6 +5,7 @@
 #include "engine/EffectChain.h"
 #include "engine/LutLibrary.h"
 #include "engine/YuvIngest.h"
+#include "fg/FrameInterpolator.h"
 #include "gfx/ComputePass.h"
 #include "gfx/VulkanContext.h"
 #include "media/VideoDecoder.h"
@@ -117,7 +118,22 @@ bool runExport(const ExportOptions& options, std::string& error)
         error = "output size too small";
         return false;
     }
-    const AVRational frameRate = info.fps > 0 ? av_d2q(info.fps, 1000000) : AVRational{30, 1};
+    const uint32_t fgMultiplier = options.fgMultiplier;
+    if (fgMultiplier != 1 && fgMultiplier != 2 && fgMultiplier != 3) {
+        error = "frame generation multiplier must be 1, 2 or 3";
+        return false;
+    }
+    std::filesystem::path fgModel;
+    if (fgMultiplier > 1) {
+        fgModel = !options.fgModel.empty() ? std::filesystem::path(options.fgModel)
+                : fg::locateRifeModel(fgMultiplier > 2 ? "rife_v4.22_lite.onnx" : "rife_v4.26.onnx");
+        if (fgModel.empty() || !std::filesystem::is_regular_file(fgModel)) {
+            error = "frame generation: RIFE model not found (see docs/LINUX.md, Frame generation)";
+            return false;
+        }
+    }
+    const AVRational sourceRate = info.fps > 0 ? av_d2q(info.fps, 1000000) : AVRational{30, 1};
+    const AVRational frameRate = av_mul_q(sourceRate, AVRational{int(fgMultiplier), 1});
 
     // ---------------------------------------------------------------- encoder
     media::EncoderRequest request;
@@ -262,6 +278,49 @@ bool runExport(const ExportOptions& options, std::string& error)
         return true;
     };
 
+    // ScaleBlit (linear -> sRGB at the output size) -> RgbToNv12 -> readback, for one picture.
+    auto recordEncode = [&](const gfx::CommandFrame& cmd, gfx::Image& source) -> bool {
+        gfx::VulkanContext::transition(cmd.cmd, encoded, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        const float c[8] = {bits(source.width), bits(source.height), bits(outW), bits(outH), 1.0f, 0, 0, 0};
+        const gfx::PassResource rs[] = {gfx::PassResource::srv(0, source.view), gfx::PassResource::uav(0, encoded.view)};
+        bool done = encodeSrgb.dispatch(cmd, rs, c, sizeof(c), (outW + 15) / 16, (outH + 15) / 16);
+        gfx::VulkanContext::transition(cmd.cmd, encoded, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        gfx::VulkanContext::transition(cmd.cmd, yPlane, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        gfx::VulkanContext::transition(cmd.cmd, uvPlane, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        const float n[8] = {bits(outW), bits(outH), 0, std::bit_cast<float>(dither), 0, 0, 0, 0};
+        const gfx::PassResource rn[] = {gfx::PassResource::srv(0, encoded.view), gfx::PassResource::uav(0, yPlane.view),
+            gfx::PassResource::uav(1, uvPlane.view)};
+        done = done && toNv12.dispatch(cmd, rn, n, sizeof(n), (outW + 15) / 16, (outH + 15) / 16);
+        for (gfx::Image* plane : {&yPlane, &uvPlane})
+            gfx::VulkanContext::transition(cmd.cmd, *plane, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {outW, outH, 1};
+        vkCmdCopyImageToBuffer(cmd.cmd, yPlane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback[cmd.slot].buffer, 1, &region);
+        region.bufferOffset = lumaBytes;
+        region.imageExtent = {outW / 2, outH / 2, 1};
+        vkCmdCopyImageToBuffer(cmd.cmd, uvPlane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback[cmd.slot].buffer, 1, &region);
+        return done;
+    };
+    auto submitEncode = [&](const gfx::CommandFrame& cmd, bool recorded, double pts) -> bool {
+        uint64_t value = 0;
+        if (!gpu.submitFrame(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, value) || !recorded) {
+            error = "GPU record failed";
+            return false;
+        }
+        inFlight.push_back({cmd.slot, value, pts});
+        return true;
+    };
+    fg::FrameInterpolator interpolator;
+    gfx::Image fgPicture;
+    double previousPts = 0;
+    uint64_t fgFrames = 0;
+
     auto lastReport = Clock::now();
     const double duration = info.durationSeconds;
     bool ok = true, first = true;
@@ -301,43 +360,48 @@ bool runExport(const ExportOptions& options, std::string& error)
         bool recorded = ingest.record(cmd, planes, frame.color, working);
         effects.setFrameInfo(submitted + 1, frame.ptsSeconds * 1000.0, first);
         gfx::Image* result = recorded ? effects.record(cmd, working, outW, outH, first) : nullptr;
+        const bool reset = first;
         first = false;
-        if (result) {
-            gfx::VulkanContext::transition(cmd.cmd, encoded, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            const float c[8] = {bits(result->width), bits(result->height), bits(outW), bits(outH), 1.0f, 0, 0, 0};
-            const gfx::PassResource rs[] = {gfx::PassResource::srv(0, result->view), gfx::PassResource::uav(0, encoded.view)};
-            recorded = encodeSrgb.dispatch(cmd, rs, c, sizeof(c), (outW + 15) / 16, (outH + 15) / 16);
-            gfx::VulkanContext::transition(cmd.cmd, encoded, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            gfx::VulkanContext::transition(cmd.cmd, yPlane, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            gfx::VulkanContext::transition(cmd.cmd, uvPlane, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            const float n[8] = {bits(outW), bits(outH), 0, std::bit_cast<float>(dither), 0, 0, 0, 0};
-            const gfx::PassResource rn[] = {gfx::PassResource::srv(0, encoded.view), gfx::PassResource::uav(0, yPlane.view),
-                gfx::PassResource::uav(1, uvPlane.view)};
-            recorded = recorded && toNv12.dispatch(cmd, rn, n, sizeof(n), (outW + 15) / 16, (outH + 15) / 16);
-            for (gfx::Image* plane : {&yPlane, &uvPlane})
-                gfx::VulkanContext::transition(cmd.cmd, *plane, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                    VK_ACCESS_2_TRANSFER_READ_BIT);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {outW, outH, 1};
-            vkCmdCopyImageToBuffer(cmd.cmd, yPlane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback[cmd.slot].buffer, 1, &region);
-            region.bufferOffset = lumaBytes;
-            region.imageExtent = {outW / 2, outH / 2, 1};
-            vkCmdCopyImageToBuffer(cmd.cmd, uvPlane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback[cmd.slot].buffer, 1, &region);
-        } else {
-            recorded = false;
-        }
-        uint64_t value = 0;
-        if (!gpu.submitFrame(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, value) || !recorded) {
+        if (!result) {
             error = "GPU record failed";
             ok = false;
             break;
         }
-        inFlight.push_back({cmd.slot, value, frame.ptsSeconds});
+        // Frame generation: the pictures between the previous frame and this one go out first.
+        uint32_t generated = 0;
+        if (fgMultiplier > 1) {
+            if (!interpolator.ready() || interpolator.width() != result->width || interpolator.height() != result->height) {
+                gpu.waitIdle();
+                fg::InterpolatorConfig config;
+                config.model = fgModel;
+                config.width = result->width;
+                config.height = result->height;
+                gpu.destroyImage(fgPicture);
+                if (!interpolator.initialize(gpu, options.shaderDir, config, error) ||
+                    !gpu.createImage2D(result->width, result->height, VK_FORMAT_R16G16B16A16_SFLOAT, storage, fgPicture, "export-fg")) {
+                    error = "frame generation: " + error;
+                    ok = false;
+                    break;
+                }
+            }
+            if (reset) interpolator.reset();
+            recorded = interpolator.push(cmd, *result);
+            if (interpolator.hasPair()) {
+                for (uint32_t j = 1; j < fgMultiplier && recorded && ok; ++j) {
+                    const float t = float(j) / float(fgMultiplier);
+                    recorded = interpolator.generate(cmd, t, fgPicture) && recordEncode(cmd, fgPicture);
+                    if (!(ok = submitEncode(cmd, recorded, previousPts + (frame.ptsSeconds - previousPts) * t))) break;
+                    ++generated;
+                    if (inFlight.size() == kSlots && !(ok = encodeOldest())) break;
+                    if (!gpu.beginFrame(cmd)) { error = "beginFrame"; ok = false; break; }
+                }
+                if (!ok) break;
+            }
+        }
+        recorded = recorded && recordEncode(cmd, *result);
+        if (!(ok = submitEncode(cmd, recorded, frame.ptsSeconds))) break;
+        previousPts = frame.ptsSeconds;
+        fgFrames += generated;
         ++submitted;
         const auto now = Clock::now();
         if (now - lastReport >= std::chrono::seconds(1)) {
@@ -354,7 +418,10 @@ bool runExport(const ExportOptions& options, std::string& error)
     gpu.waitIdle();
     if (out.headerWritten) av_write_trailer(out.format);
     for (auto& b : readback) gpu.destroyBuffer(b);
-    for (gfx::Image* i : {&working, &encoded, &yPlane, &uvPlane}) gpu.destroyImage(*i);
+    for (gfx::Image* i : {&working, &encoded, &yPlane, &uvPlane, &fgPicture}) gpu.destroyImage(*i);
+    interpolator.shutdown();
+    if (fgMultiplier > 1)
+        log::info(kComponent, std::format("frame generation {}X ({}): {} generated pictures", fgMultiplier, interpolator.modelName(), fgFrames));
     effects.destroy();
     ingest.destroy();
     encodeSrgb.destroy();

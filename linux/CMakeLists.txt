@@ -142,7 +142,7 @@ veyra_add_spirv_shader(RifeNetDeconv2x OUTPUT RifeNetDeconv2xOct4 DEFINES RIFE_O
 foreach(shader IN ITEMS RifeNetEltwise RifeNetResize RifeNetGridSample)
   veyra_add_spirv_shader(${shader} ${VEYRA_RIFE_FLAGS})
 endforeach()
-foreach(shader IN ITEMS RifePack RifeUnpack RifeShotChange)
+foreach(shader IN ITEMS RifeFramePack RifeFrameUnpack RifeShotChange)
   veyra_add_spirv_shader(${shader})
 endforeach()
 add_custom_target(veyra_linux_shaders ALL DEPENDS ${VEYRA_SPIRV_OUTPUTS})
@@ -172,6 +172,7 @@ add_library(veyra_linux_core STATIC
   fg/OnnxEval.cpp
   fg/RifePlan.cpp
   fg/RifeVk.cpp
+  fg/FrameInterpolator.cpp
   "${PROJECT_SOURCE_DIR}/src/beauty/OnnxLite.cpp"
   "${PROJECT_SOURCE_DIR}/src/beauty/TfliteLite.cpp"
   # Shared with Windows (portable C++).

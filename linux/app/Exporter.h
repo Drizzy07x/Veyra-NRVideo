@@ -1,7 +1,8 @@
 #pragma once
 
 // Video export with the effect chain applied (the Linux counterpart of the
-// Windows VideoExportJob): decode -> YUV ingest -> effects -> sRGB encode ->
+// Windows VideoExportJob): decode -> YUV ingest -> effects -> [frame
+// generation: RIFE pictures between consecutive frames] -> sRGB encode ->
 // RgbToNv12 on the GPU -> readback (export only; never on the playback path)
 // -> libavcodec encoder -> mux. Audio is stream-copied when the container
 // accepts the codec. Up to kSlots frames are in flight so the GPU, the copy
@@ -25,6 +26,11 @@ struct ExportOptions {
     bool validation = false;
     bool audio = true;
     engine::EffectSettings effects;
+    // Frame generation (RIFE): 2 or 3 pictures per source frame; 1 = off. The output frame
+    // rate is the source rate times this. fgModel: a model file, or empty for the default
+    // of the multiplier (rife_v4.26 for 2X, rife_v4.22_lite for 3X, like Windows).
+    uint32_t fgMultiplier = 1;
+    std::string fgModel;
     std::function<void(double fraction, double fps)> progress; // called about once per second
     const std::atomic<bool>* cancel = nullptr;
 };
