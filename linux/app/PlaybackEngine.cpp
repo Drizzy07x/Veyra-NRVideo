@@ -699,12 +699,12 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
             arrivalInterval_ = 0.9 * arrivalInterval_ + 0.1 * (arrival - lastArrival_);
         lastArrival_ = arrival;
         // With frame generation the in-between picture is due half an interval before the newer
-        // picture, so the delay must also cover its computation (spread over refreshes) and one
-        // refresh of margin. The target moves slowly: every change shifts the clock.
+        // picture, so the delay must also cover its computation (spread over refreshes; twice, as
+        // it may wait for the previous pair's) and one refresh of margin. The target moves slowly: every change shifts the clock.
         double target = 2.0 * arrivalInterval_;
         if (fgActive()) {
             const double wall = fg_.pictureWallMs() / 1000.0;
-            if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + wall + fg_.refreshSeconds());
+            if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + 2.0 * wall + fg_.refreshSeconds());
         }
         target = std::clamp(target, 0.02, 0.1);
         liveDelay_ = liveDelay_ <= 0 ? target : liveDelay_ + 0.05 * (target - liveDelay_);
