@@ -251,11 +251,15 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
             if (r == V4l2Capture::Result::Error) return Result::Error;
             if (r == V4l2Capture::Result::Timeout) continue; // no signal yet / dropped buffer
             FramePtr frame(raw);
+            out.dequeued = std::chrono::steady_clock::now();
             if (captureEpoch_ < 0) captureEpoch_ = seconds;
             // Capture timestamps relative to the first frame; never fabricated.
             frame->best_effort_timestamp = AV_NOPTS_VALUE;
             if (!normalize(frame.get(), out)) return Result::Error;
             out.ptsSeconds = seconds - captureEpoch_;
+            // V4L2 timestamps are CLOCK_MONOTONIC, the clock steady_clock reads on Linux.
+            out.captured = std::chrono::steady_clock::time_point(
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds)));
             out.ptsKnown = true;
             return Result::Frame;
         }

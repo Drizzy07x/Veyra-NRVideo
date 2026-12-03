@@ -115,6 +115,9 @@ public:
     std::function<void()> fullscreenToggleRequested;
     std::function<void()> quitRequested;
     std::function<void()> renderRequested; // something changed outside tick() (seek, pause, effects)
+    // Live: called on the decode thread (under the queue lock) when a frame was queued, so the
+    // GUI thread wakes at once instead of polling. Set with setFrameQueued (any thread).
+    void setFrameQueued(std::function<void()> callback);
 
     // ---- GPU side (GUI thread, Qt Quick basic render loop)
     bool initGpu(gfx::VulkanContext& gpu, std::string& error);
@@ -215,9 +218,15 @@ private:
     bool simulateLive_ = false;
     // Live frame generation: arrival times (seconds since started_), their interval, the delay.
     double lastArrival_ = -1, arrivalInterval_ = 1.0 / 60.0, liveDelay_ = 2.0 / 60.0;
+    // Live latency (per stats window): driver timestamp -> queued, queued -> recorded.
+    double latencyCaptureMs_ = 0, latencyQueueMs_ = 0, latencyDriverMs_ = 0;
+    uint32_t latencyCount_ = 0;
 
     // Stats (once per second).
-    uint64_t shown_ = 0, dropped_ = 0, presents_ = 0;
+    uint64_t shown_ = 0, presents_ = 0;
+    std::atomic<uint64_t> dropped_{0};
+    std::function<void()> frameQueued_;   // guarded by queueMutex_
+    double captureOffset_ = -1;           // live: arrival - driver timestamp, smoothed (s)   // also counted on the decode thread
     uint64_t shownWindow_ = 0, presentsWindow_ = 0;
     Clock::time_point statsTime_ = Clock::now();
     double ingestMsWindow_ = 0, effectsMsWindow_ = 0;

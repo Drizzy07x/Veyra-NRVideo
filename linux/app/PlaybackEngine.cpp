@@ -68,9 +68,11 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
     }
     const auto& info = decoder_.info();
     if (info.width && info.height) frameAspect_ = double(info.width) / info.height;
-    decodeThread_ = std::thread([this] { decodeLoop(); });
+    // Before the decode thread starts: it reads live() at once.
     simulateLive_ = !info.live && std::getenv("VEYRA_SIMULATE_LIVE") != nullptr;
     lastArrival_ = -1;
+    captureOffset_ = -1;
+    decodeThread_ = std::thread([this] { decodeLoop(); });
     if (options_.audio && !live()) {
         std::string audioError;
         if (audioDecoder_.open(options_.path, audioError) &&
@@ -259,6 +261,7 @@ void PlaybackEngine::decodeLoop()
                 ++dropped_;
             }
             queue_.push_back(std::move(frame));
+            if (live && frameQueued_) frameQueued_();
         } else if (decoder_.info().live) {
             // No signal / transient device error: keep trying until stopped.
             queueMutex_.unlock();
@@ -486,7 +489,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             if (paused_) waitMs = 20;
             else if (fg_.working() || pending_) waitMs = 1;   // the network advances one piece per frame
             else waitMs = std::clamp(int(untilNext * 1000.0), 1, 20);
-        } else if (live()) waitMs = 2;
+        } else if (live()) waitMs = 10;   // the decode thread wakes the GUI thread (setFrameQueued)
         else if (!paused_) {
             if (queue_.empty()) waitMs = ended ? 50 : 2; // decoder behind: poll briefly
             else if (clockStarted_)
@@ -506,20 +509,30 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
     const double windowSeconds = std::chrono::duration<double>(now - statsTime_).count();
     if (windowSeconds >= 1.0) {
         statsLine_ = std::format("{:.1f} fps shown · {:.1f} frames/s drawn · {} dropped · ingest {:.2f} ms · effects {:.2f} ms",
-            shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds, dropped_,
+            shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds, dropped_.load(),
             shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0);
         if (fgActive()) {
             const auto& st = fg_.stats();
             const double generated = double(st.generated - fgGeneratedSeen_) / windowSeconds;
             statsLine_ += std::format(" · FG {}X {:.1f} generated/s, {} late", fg_.multiplier(), generated, st.late);
             fgRate_ = std::format("{:.0f} generated/s, {} late", generated, st.late - fgLateSeen_);
-            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total)", fg_.multiplier(), generated, st.late));
+            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total) picture={:.1f} ms wall delay={:.0f} ms", fg_.multiplier(), generated,
+                st.late, fg_.pictureWallMs(), liveDelay_ * 1000.0));
             fgGeneratedSeen_ = st.generated;
             fgLateSeen_ = st.late;
         }
         log::info(kComponent, std::format("pts={:.2f}s shown={:.1f}/s drawn={:.1f}/s dropped={} ingest={:.2f}ms/frame "
             "effects={:.2f}ms (CPU record)", currentPts_, shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds,
-            dropped_, shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0));
+            dropped_.load(), shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0));
+        if (latencyCount_) {
+            // Until the picture is on screen add the delay (frame generation) and the swap chain.
+            const double capture = latencyCaptureMs_ / latencyCount_, queue = latencyQueueMs_ / latencyCount_;
+            log::info(kComponent, std::format("live latency: driver->queued {:.1f} ms (dequeue {:.1f}), queued->recorded {:.1f} ms{}", capture,
+                latencyDriverMs_ / latencyCount_, queue,
+                fgActive() ? std::format(", display delay {:.1f} ms (from queued)", liveDelay_ * 1000.0) : std::string()));
+            latencyCaptureMs_ = latencyQueueMs_ = latencyDriverMs_ = 0;
+            latencyCount_ = 0;
+        }
         if (audioActive_) {
             if (const auto audio = audioOut_.clock(now))
                 log::trace(kComponent, std::format("audio clock {:.3f}s video pts {:.3f}s (A-V {:+.1f} ms)", *audio, currentPts_,
@@ -532,10 +545,18 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
     return needsRecord();
 }
 
+void PlaybackEngine::setFrameQueued(std::function<void()> callback)
+{
+    std::lock_guard lock(queueMutex_);
+    frameQueued_ = std::move(callback);
+}
+
 void PlaybackEngine::framePresented()
 {
     ++presents_;
     ++presentsWindow_;
+    // Async frame generation: the frame is submitted, so runs that read what it packed can go.
+    if (fgActive()) fg_.afterSubmit(fgClock(Clock::now()));
 }
 
 void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
@@ -551,6 +572,12 @@ void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
     if (pending_) {
         media::DecodedFrame next = std::move(*pending_);
         pending_.reset();
+        if (live() && next.captured.time_since_epoch().count() > 0 && next.arrival >= next.captured) {
+            latencyCaptureMs_ += std::chrono::duration<double, std::milli>(next.arrival - next.captured).count();
+            latencyDriverMs_ += std::chrono::duration<double, std::milli>(next.dequeued - next.captured).count();
+            latencyQueueMs_ += std::chrono::duration<double, std::milli>(now - next.arrival).count();
+            ++latencyCount_;
+        }
         engine::YuvPlanesView planes;
         if (!engine::describeFrame(*next.frame, planes)) {
             log::error(kComponent, "decoded frame has no upload layout");
@@ -694,17 +721,36 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
         // Live: the picture's time is its arrival. The delay keeps two frame intervals (at least
         // 20 ms) between a picture's arrival and its display, so the picture after it exists
         // before the ones in between are due.
-        const double arrival = std::chrono::duration<double>(next.arrival - started_).count();
+        double arrival = std::chrono::duration<double>(next.arrival - started_).count();
+        if (next.captured.time_since_epoch().count() > 0) {
+            // The driver's timestamp paces pictures evenly; the arrival time carries the decode
+            // thread's wake-up jitter. Keep the arrival scale with a smoothed offset.
+            const double captured = std::chrono::duration<double>(next.captured - started_).count();
+            const double offset = arrival - captured;
+            captureOffset_ = captureOffset_ < 0 || std::abs(offset - captureOffset_) > 0.1 ? offset
+                : 0.98 * captureOffset_ + 0.02 * offset;
+            arrival = captured + captureOffset_;
+        }
         if (lastArrival_ >= 0 && arrival > lastArrival_ && arrival - lastArrival_ < 0.25)
             arrivalInterval_ = 0.9 * arrivalInterval_ + 0.1 * (arrival - lastArrival_);
         lastArrival_ = arrival;
+        if (next.captured.time_since_epoch().count() > 0 && next.arrival >= next.captured) {
+            latencyCaptureMs_ += std::chrono::duration<double, std::milli>(next.arrival - next.captured).count();
+            latencyDriverMs_ += std::chrono::duration<double, std::milli>(next.dequeued - next.captured).count();
+            latencyQueueMs_ += std::chrono::duration<double, std::milli>(now - next.arrival).count();
+            ++latencyCount_;
+        }
         // With frame generation the in-between picture is due half an interval before the newer
-        // picture, so the delay must also cover its computation (spread over refreshes; twice, as
-        // it may wait for the previous pair's) and one refresh of margin. The target moves slowly: every change shifts the clock.
-        double target = 2.0 * arrivalInterval_;
-        if (fgActive()) {
+        // picture, so the delay must also cover its computation (spread over refreshes) and one
+        // refresh of margin. The target moves slowly: every change shifts the clock.
+        double target = 1.25 * arrivalInterval_;
+        if (fgActive() && fg_.asyncMode()) {
+            // Async: measured directly, how far behind its time each in-between picture was ready.
+            const double need = fg_.requiredDelaySeconds();
+            target = need > 0 ? need : 0.5 * arrivalInterval_ + 0.015 + fg_.refreshSeconds();
+        } else if (fgActive()) {
             const double wall = fg_.pictureWallMs() / 1000.0;
-            if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + 2.0 * wall + fg_.refreshSeconds());
+            if (wall > 0) target = std::max(target, 0.5 * arrivalInterval_ + wall + fg_.refreshSeconds());
         }
         target = std::clamp(target, 0.02, 0.1);
         liveDelay_ = liveDelay_ <= 0 ? target : liveDelay_ + 0.05 * (target - liveDelay_);
@@ -784,7 +830,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
             }
         }
     }
-    if (!fg_.work(frame, fgClock(now))) {
+    if (!fg_.work(frame, fgClock(now), live() ? liveDelay_ : 0.0)) {
         log::error(kComponent, "frame generation off: network recording failed");
         std::string ignored;
         fg_.setMultiplier(1, ignored);

@@ -26,6 +26,39 @@ namespace {
 constexpr const char* kComponent = "v4l2";
 constexpr uint32_t kBufferCount = 4;
 
+void yuyvToNv12(const uint8_t* src, size_t srcStride, uint32_t width, uint32_t height, uint8_t* luma, int lumaStride,
+    uint8_t* chroma, int chromaStride)
+{
+    const uint32_t pairs = width / 2;
+    for (uint32_t y = 0; y + 1 < height; y += 2) {
+        const uint8_t* __restrict a = src + size_t(y) * srcStride;
+        const uint8_t* __restrict b = a + srcStride;
+        uint8_t* __restrict la = luma + size_t(y) * lumaStride;
+        uint8_t* __restrict lb = la + lumaStride;
+        uint8_t* __restrict c = chroma + size_t(y / 2) * chromaStride;
+        for (uint32_t x = 0; x < pairs; ++x) {
+            la[2 * x] = a[4 * x];
+            la[2 * x + 1] = a[4 * x + 2];
+            lb[2 * x] = b[4 * x];
+            lb[2 * x + 1] = b[4 * x + 2];
+            c[2 * x] = uint8_t((a[4 * x + 1] + b[4 * x + 1] + 1) >> 1);
+            c[2 * x + 1] = uint8_t((a[4 * x + 3] + b[4 * x + 3] + 1) >> 1);
+        }
+    }
+    if (height & 1) {   // odd height: the last row's chroma alone
+        const uint32_t y = height - 1;
+        const uint8_t* a = src + size_t(y) * srcStride;
+        uint8_t* l = luma + size_t(y) * lumaStride;
+        uint8_t* c = chroma + size_t(y / 2) * chromaStride;
+        for (uint32_t x = 0; x < pairs; ++x) {
+            l[2 * x] = a[4 * x];
+            l[2 * x + 1] = a[4 * x + 2];
+            c[2 * x] = a[4 * x + 1];
+            c[2 * x + 1] = a[4 * x + 3];
+        }
+    }
+}
+
 int xioctl(int fd, unsigned long request, void* arg)
 {
     int r;
@@ -297,7 +330,10 @@ V4l2Capture::Result V4l2Capture::read(AVFrame*& out, double& seconds, int timeou
         ok = avcodec_send_packet(mjpeg_, packet_) >= 0 && avcodec_receive_frame(mjpeg_, f) >= 0;
         av_packet_unref(packet_);
     } else {
-        f->format = pixelFormat_ == V4L2_PIX_FMT_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUYV422;
+        // YUYV becomes NV12 here, in one pass over the driver's buffer (no copy + swscale on the
+        // decode thread: that took ~2 ms of every 1080p frame's latency). Chroma rows are
+        // averaged in pairs (4:2:2 -> 4:2:0, centred like a vertical half-pixel filter).
+        f->format = AV_PIX_FMT_NV12;
         f->width = int(width_);
         f->height = int(height_);
         ok = av_frame_get_buffer(f, 64) >= 0;
@@ -308,8 +344,7 @@ V4l2Capture::Result V4l2Capture::read(AVFrame*& out, double& seconds, int timeou
             for (uint32_t y = 0; y < height_ / 2; ++y) std::memcpy(f->data[1] + size_t(y) * f->linesize[1], uv + size_t(y) * stride, width_);
         } else if (ok) {
             const uint32_t stride = bytesPerLine_ ? bytesPerLine_ : width_ * 2;
-            for (uint32_t y = 0; y < height_; ++y)
-                std::memcpy(f->data[0] + size_t(y) * f->linesize[0], data + size_t(y) * stride, size_t(width_) * 2);
+            yuyvToNv12(data, stride, width_, height_, f->data[0], f->linesize[0], f->data[1], f->linesize[1]);
         }
     }
     xioctl(fd_, VIDIOC_QBUF, &b); // hand the buffer back before anything else
