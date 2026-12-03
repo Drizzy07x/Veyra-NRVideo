@@ -114,6 +114,7 @@ struct RifeNet::Impl {
     std::vector<uint16_t> halfWeights;
     std::vector<uint32_t> coopOffset;   // per step: fp16 block offset, or kNoCoop
     static constexpr uint32_t kNoCoop = 0xffffffffu;
+    uint64_t deconvCellsMin = 4096;     // sub-pixel deconvolution from this many cells x groups (RX 7700)
     uint64_t splitBelow = 256;          // blocked 3x3: split the channels below this many workgroups
     uint32_t forcedPx = 0;              // VEYRA_FG_PX: 1 = plain kernels, 2 / 4 = blocked (tuning)
     bool ok = false;
@@ -161,6 +162,7 @@ struct RifeNet::Impl {
                 }
         if (const char* v = std::getenv("VEYRA_FG_PX")) forcedPx = uint32_t(std::atoi(v));
         if (const char* v = std::getenv("VEYRA_FG_SPLIT_BELOW")) splitBelow = uint64_t(std::atoll(v));
+        if (const char* v = std::getenv("VEYRA_FG_DECONV_MIN")) deconvCellsMin = uint64_t(std::atoll(v));
         if (!eltwise.create(*context, (dir / "RifeNetEltwise.spv").string(), error) ||
             !resize.create(*context, (dir / "RifeNetResize.spv").string(), error) ||
             !grid.create(*context, (dir / "RifeNetGridSample.spv").string(), error))
@@ -315,7 +317,7 @@ struct RifeNet::Impl {
             uint32_t perGroup = 64;
             uint64_t cells = pixels;
             if (s.op == StepOp::Deconv && s.kernel == 4 && s.stride == 2 && s.pad == 1 && !s.residual &&
-                uint64_t(s.source.dims[2] * s.source.dims[3]) * batchGroups >= 64 * 1024) {
+                uint64_t(s.source.dims[2] * s.source.dims[3]) * batchGroups >= deconvCellsMin) {
                 variant = c.outChannels <= 4 ? Deconv2xOct4 : Deconv2x;
                 cells = uint64_t(s.source.dims[2] * s.source.dims[3]);
             } else if (c.outChannels > 4 && (pixels + 63) / 64 * batchGroups < 1024) {
@@ -345,10 +347,8 @@ struct RifeNet::Impl {
             c.code = uint32_t(s.code);
             c.blocksize = s.blocksize;
             c.alpha = bits(s.alpha);
-            uint32_t gx = 0, gy = 0;
-            splitGroups((uint64_t(c.total) + 255) / 256, gx, gy);
-            c.groupsX = gx;
-            return eltwise.dispatch(frame, r, &c, sizeof(c), gx, gy, 1);
+            return eltwise.dispatch(frame, r, &c, sizeof(c), uint32_t((s.out.dims[3] + 63) / 64), uint32_t((s.out.dims[2] + 3) / 4),
+                uint32_t(s.out.dims[0] * s.out.dims[1]));
         }
         case StepOp::Resize: {
             ResizeConstants c{};
@@ -363,10 +363,7 @@ struct RifeNet::Impl {
             c.alignCorners = s.alignCorners ? 1 : 0;
             c.total = uint32_t(s.out.count());
             c.segments = uint32_t(s.source.parts.size());
-            uint32_t gx = 0, gy = 0;
-            splitGroups((uint64_t(c.total) + 255) / 256, gx, gy);
-            c.groupsX = gx;
-            return resize.dispatch(frame, r, &c, sizeof(c), gx, gy, 1);
+            return resize.dispatch(frame, r, &c, sizeof(c), (c.outW + 63) / 64, (c.outH + 3) / 4, uint32_t(s.out.dims[0]));
         }
         case StepOp::GridSample: {
             GridConstants c{};
