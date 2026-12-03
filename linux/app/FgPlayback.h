@@ -77,6 +77,8 @@ public:
     double firstEntryTime() const { return entries_.empty() ? 0.0 : entries_.front().time; }
     double nextEntryTime() const { return entries_.empty() ? 1e18 : entries_.front().time; }
     const FgPlaybackStats& stats() const { return stats_; }
+    // Pictures per source frame actually generated (the display refresh can cap the multiplier).
+    uint32_t effectiveMultiplier() const { return effective_; }
     std::string modelName() const { return interpolator_.ready() ? interpolator_.modelName() : std::string(); }
 
 private:
@@ -122,6 +124,7 @@ private:
     double lastPts_ = 0;
 
     float scale_ = 0.0f;
+    uint32_t effective_ = 0;
     double budgetMs_ = 5.0, refreshMs_ = 1000.0 / 60.0;
     std::vector<double> stepMs_;        // estimated, then measured GPU time per network step
     bool profiling_ = false, measured_ = false;

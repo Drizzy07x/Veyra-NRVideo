@@ -133,7 +133,13 @@ public:
     double frameAspect() const { return frameAspect_; }
 
 private:
-    bool fgActive() const { return fg_.enabled() && gpu_ && !decoder_.info().live; }
+    bool fgActive() const { return fg_.enabled() && gpu_; }
+    // Live source: a capture device, or a file played as one (VEYRA_SIMULATE_LIVE=1, tests:
+    // frames released at their time, no audio, no seek).
+    bool live() const { return decoder_.info().live || simulateLive_; }
+    // Frame generation clock: media time for files; for live sources the arrival time of the
+    // pictures shifted back by the live delay (the picture after the shown one must exist).
+    double fgClock(Clock::time_point now);
     void recordFrameGeneration(const gfx::CommandFrame& frame, gfx::Image& display);
     bool ingestPending(const gfx::CommandFrame& frame, Clock::time_point now, double& pts, bool& discontinuity);
     void blitToDisplay(const gfx::CommandFrame& frame, gfx::Image& source, gfx::Image& display);
@@ -206,6 +212,9 @@ private:
     bool fgNeedsRecord_ = false;
     uint64_t fgGeneratedSeen_ = 0, fgLateSeen_ = 0;
     std::string fgRate_, fgNotice_;   // panel status
+    bool simulateLive_ = false;
+    // Live frame generation: arrival times (seconds since started_), their interval, the delay.
+    double lastArrival_ = -1, arrivalInterval_ = 1.0 / 60.0, liveDelay_ = 2.0 / 60.0;
 
     // Stats (once per second).
     uint64_t shown_ = 0, dropped_ = 0, presents_ = 0;

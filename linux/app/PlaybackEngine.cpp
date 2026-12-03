@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 
@@ -68,7 +69,9 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
     const auto& info = decoder_.info();
     if (info.width && info.height) frameAspect_ = double(info.width) / info.height;
     decodeThread_ = std::thread([this] { decodeLoop(); });
-    if (options_.audio && !decoder_.info().live) {
+    simulateLive_ = !info.live && std::getenv("VEYRA_SIMULATE_LIVE") != nullptr;
+    lastArrival_ = -1;
+    if (options_.audio && !live()) {
         std::string audioError;
         if (audioDecoder_.open(options_.path, audioError) &&
             audioOut_.open(audioDecoder_.sampleRate(), media::AudioDecoder::kChannels,
@@ -167,7 +170,7 @@ void PlaybackEngine::setPaused(bool paused)
 
 void PlaybackEngine::seekTo(double seconds)
 {
-    if (!options_.path.empty() && !decoder_.info().live) requestSeek(seconds);
+    if (!options_.path.empty() && !live()) requestSeek(seconds);
 }
 
 void PlaybackEngine::setVolume(float volume)
@@ -212,7 +215,8 @@ void PlaybackEngine::decodeLoop()
     // before the target are decoded but not queued (accurate seek).
     // Live capture never waits for queue space: the oldest frame is dropped
     // (counted) so latency stays at most kQueueDepth frames.
-    const bool live = decoder_.info().live;
+    const bool live = this->live();
+    auto released = Clock::now();   // simulated live: frames leave at their time from here
     double dropBefore = -1.0;
     bool wrapping = false, markDiscontinuity = false; // loop wrap -> first frame after it re-anchors the clock
     while (!stop_) {
@@ -232,6 +236,7 @@ void PlaybackEngine::decodeLoop()
             }
         }
         if (seek) {
+            released = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(*seek));
             dropBefore = decoder_.seek(*seek) ? *seek : -1.0;
             markDiscontinuity = wrapping;
             wrapping = false;
@@ -239,6 +244,9 @@ void PlaybackEngine::decodeLoop()
         }
         media::DecodedFrame frame;
         const auto r = decoder_.next(frame);
+        if (simulateLive_ && r == media::VideoDecoder::Result::Frame)
+            std::this_thread::sleep_until(released + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(frame.ptsSeconds)));
+        frame.arrival = Clock::now();
         std::lock_guard lock(queueMutex_);
         if (generation != seekGeneration_) continue; // a seek landed meanwhile: drop stale output
         if (r == media::VideoDecoder::Result::Frame) {
@@ -251,7 +259,7 @@ void PlaybackEngine::decodeLoop()
                 ++dropped_;
             }
             queue_.push_back(std::move(frame));
-        } else if (live) {
+        } else if (decoder_.info().live) {
             // No signal / transient device error: keep trying until stopped.
             queueMutex_.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -427,7 +435,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
                 queue_.pop_front();
                 picked = true;
             }
-        } else if (decoder_.info().live && !queue_.empty() && !paused_) {
+        } else if (live() && !queue_.empty() && !paused_) {
             // Live: newest frame now; anything older is late by definition.
             while (!queue_.empty()) {
                 if (pending_) ++dropped_;
@@ -463,12 +471,12 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             }
         }
         if (fgActive()) {
-            const double untilNext = clockStarted_ ? fg_.nextEntryTime() - mediaTime(now) : 0.0;
+            const double untilNext = clockStarted_ || live() ? fg_.nextEntryTime() - fgClock(now) : 0.0;
             fgNeedsRecord_ = pending_.has_value() || (!paused_ && (fg_.working() || (fg_.hasEntries() && untilNext <= 0.0)));
             if (paused_) waitMs = 20;
             else if (fg_.working() || pending_) waitMs = 1;   // the network advances one piece per frame
             else waitMs = std::clamp(int(untilNext * 1000.0), 1, 20);
-        } else if (decoder_.info().live) waitMs = 2;
+        } else if (live()) waitMs = 2;
         else if (!paused_) {
             if (queue_.empty()) waitMs = ended ? 50 : 2; // decoder behind: poll briefly
             else if (clockStarted_)
@@ -623,10 +631,6 @@ bool PlaybackEngine::setFrameGeneration(uint32_t multiplier, std::string& error)
         std::string& error;
         ~Notice() { if (!error.empty()) target = error; }
     } notice{fgNotice_, error};
-    if (multiplier > 1 && decoder_.info().live) {
-        error = "frame generation needs a file: a live source has no frames ahead of the shown one";
-        return false;
-    }
     if (!fg_.setMultiplier(multiplier, error)) return false;
     options_.fgMultiplier = multiplier;
     historyReset_ = true;
@@ -648,11 +652,20 @@ std::string PlaybackEngine::frameGenerationStatus() const
 {
     if (!fg_.enabled()) return fgNotice_;
     std::string text = std::format("{}X", fg_.multiplier());
+    if (fg_.effectiveMultiplier() && fg_.effectiveMultiplier() < fg_.multiplier())
+        text += std::format(" (display: {}X)", fg_.effectiveMultiplier());
+    if (live()) text += std::format(" · live delay {:.0f} ms", liveDelay_ * 1000.0);
     const std::string model = fg_.modelName();
     if (!model.empty()) text += " · " + model;
     if (!fgRate_.empty()) text += " · " + fgRate_;
     if (!fgNotice_.empty()) text += " · " + fgNotice_;
     return text;
+}
+
+double PlaybackEngine::fgClock(Clock::time_point now)
+{
+    if (live()) return std::chrono::duration<double>(now - started_).count() - liveDelay_;
+    return clockStarted_ ? mediaTime(now) : fg_.firstEntryTime();
 }
 
 void PlaybackEngine::setRefreshRate(double hz)
@@ -667,6 +680,18 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
     (void)now;
     media::DecodedFrame next = std::move(*pending_);
     pending_.reset();
+    if (live()) {
+        // Live: the picture's time is its arrival. The delay keeps two frame intervals (at least
+        // 20 ms) between a picture's arrival and its display, so the picture after it exists
+        // before the ones in between are due.
+        const double arrival = std::chrono::duration<double>(next.arrival - started_).count();
+        if (lastArrival_ >= 0 && arrival > lastArrival_ && arrival - lastArrival_ < 0.25)
+            arrivalInterval_ = 0.9 * arrivalInterval_ + 0.1 * (arrival - lastArrival_);
+        lastArrival_ = arrival;
+        liveDelay_ = std::clamp(2.0 * arrivalInterval_, 0.02, 0.1);
+        next.ptsSeconds = arrival;
+        next.discontinuity = false;
+    }
     engine::YuvPlanesView planes;
     if (!engine::describeFrame(*next.frame, planes)) {
         log::error(kComponent, "decoded frame has no upload layout");
@@ -740,7 +765,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
             }
         }
     }
-    if (!fg_.work(frame, clockStarted_ ? mediaTime(now) : fg_.firstEntryTime())) {
+    if (!fg_.work(frame, fgClock(now))) {
         log::error(kComponent, "frame generation off: network recording failed");
         std::string ignored;
         fg_.setMultiplier(1, ignored);
@@ -749,18 +774,15 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
     }
     double pts = 0;
     gfx::Image* picture = nullptr;
-    if (!paused_ || !haveFrame_) {
-        const double mediaNow = clockStarted_ ? mediaTime(now) : fg_.firstEntryTime();
-        picture = fg_.present(frame, mediaNow, pts);
-    }
+    if (!paused_ || !haveFrame_) picture = fg_.present(frame, fgClock(now), pts);
     if (picture) {
-        if (!clockStarted_) {
+        if (!clockStarted_ && !live()) {
             clockStarted_ = true;
             anchorPts_ = pts;
             anchorTime_ = now;
         }
         haveFrame_ = true;
-        currentPts_ = pts;
+        currentPts_ = live() ? 0.0 : pts;
         ++shown_;
         ++shownWindow_;
         blitToDisplay(frame, *picture, display);
