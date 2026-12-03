@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+struct AVBufferPool;
 struct AVCodecContext;
 struct AVFrame;
 struct AVPacket;
@@ -59,6 +60,10 @@ private:
     int colorspace_ = 0, quantization_ = 0, ycbcrEnc_ = 0, xferFunc_ = 0;
     AVCodecContext* mjpeg_ = nullptr;
     AVPacket* packet_ = nullptr;
+    // NV12 output pictures (YUYV/NV12 capture): reused instead of a fresh multi-megabyte
+    // allocation (and its page faults) per frame. Freed once the last picture is released.
+    AVBufferPool* pool_ = nullptr;
+    int poolStride_ = 0;
     bool streaming_ = false;
     std::string description_;
 };

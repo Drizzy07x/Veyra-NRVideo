@@ -516,8 +516,8 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             const double generated = double(st.generated - fgGeneratedSeen_) / windowSeconds;
             statsLine_ += std::format(" · FG {}X {:.1f} generated/s, {} late", fg_.multiplier(), generated, st.late);
             fgRate_ = std::format("{:.0f} generated/s, {} late", generated, st.late - fgLateSeen_);
-            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total) picture={:.1f} ms wall delay={:.0f} ms", fg_.multiplier(), generated,
-                st.late, fg_.pictureWallMs(), liveDelay_ * 1000.0));
+            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total) picture={:.1f} ms wall source={:.2f} ms GPU delay={:.0f} ms",
+                fg_.multiplier(), generated, st.late, fg_.pictureWallMs(), fg_.sourceMs(), liveDelay_ * 1000.0));
             fgGeneratedSeen_ = st.generated;
             fgLateSeen_ = st.late;
         }
@@ -707,8 +707,9 @@ double PlaybackEngine::fgClock(Clock::time_point now)
 
 void PlaybackEngine::setRefreshRate(double hz)
 {
-    // Leave about 2.5 ms of each refresh for the rest of the frame (ingest, effects, Qt Quick).
-    fg_.setRefresh(hz, 2.5);
+    // Leave 1.5 ms of each refresh for Qt Quick, the display blit and presentation; frames
+    // that ingest a picture also lose its measured GPU time (ingest, effects, pack).
+    fg_.setRefresh(hz, 1.5);
 }
 
 // Ingest + effects for pending_ into working_ / the effect chain (frame generation path).
@@ -798,6 +799,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
     if (pending_) {
         double pts = 0;
         bool discontinuity = false;
+        fg_.beginSourceTiming(frame);
         if (ingestPending(frame, now, pts, discontinuity)) {
             if (effectsDirty_) {
                 if (lutReload_) effects_.invalidateLut();
@@ -829,6 +831,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
                 fgNotice_ = "off: " + error;
             }
         }
+        fg_.endSourceTiming(frame);
     }
     if (!fg_.work(frame, fgClock(now), live() ? liveDelay_ : 0.0)) {
         log::error(kComponent, "frame generation off: network recording failed");

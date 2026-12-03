@@ -90,6 +90,8 @@ private:
     StreamInfo info_{};
     std::unique_ptr<V4l2Capture> capture_;
     double captureEpoch_ = -1;
+    std::string capturePath_;
+    uint32_t silentPeriods_ = 0;   // consecutive 2 s periods without a capture frame
 };
 
 } // namespace veyra::lnx::media

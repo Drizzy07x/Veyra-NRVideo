@@ -22,6 +22,8 @@ bool FgPlayback::create(gfx::VulkanContext& gpu, const std::string& shaderDir)
     info.queryType = VK_QUERY_TYPE_TIMESTAMP;
     info.queryCount = kChunkSlots * 2;
     if (vkCreateQueryPool(gpu.device(), &info, nullptr, &chunkQueries_) != VK_SUCCESS) chunkQueries_ = VK_NULL_HANDLE;
+    info.queryCount = kSourceSlots * 2;
+    if (vkCreateQueryPool(gpu.device(), &info, nullptr, &sourceQueries_) != VK_SUCCESS) sourceQueries_ = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(gpu.physicalDevice(), &props);
     timestampNs_ = props.limits.timestampPeriod;
@@ -47,6 +49,54 @@ void FgPlayback::readChunkTimes()
     }
 }
 
+void FgPlayback::beginSourceTiming(const gfx::CommandFrame& frame)
+{
+    sourceThisFrame_ = true;
+    sourceOpen_ = -1;
+    if (!sourceQueries_ || sourcePending_[nextSource_]) return;
+    sourceOpen_ = int(nextSource_);
+    vkCmdResetQueryPool(frame.cmd, sourceQueries_, nextSource_ * 2, 2);
+    vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sourceQueries_, nextSource_ * 2);
+}
+
+void FgPlayback::endSourceTiming(const gfx::CommandFrame& frame)
+{
+    if (sourceOpen_ < 0) return;
+    const uint32_t q = uint32_t(sourceOpen_);
+    vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sourceQueries_, q * 2 + 1);
+    sourcePending_[q] = true;
+    nextSource_ = (q + 1) % kSourceSlots;
+    sourceOpen_ = -1;
+}
+
+void FgPlayback::readSourceTimes()
+{
+    if (!sourceQueries_) return;
+    for (uint32_t k = 0; k < kSourceSlots; ++k) {
+        if (!sourcePending_[k]) continue;
+        uint64_t stamps[2] = {};
+        if (vkGetQueryPoolResults(gpu_->device(), sourceQueries_, k * 2, 2, sizeof(stamps), stamps, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            continue;   // not complete yet
+        sourcePending_[k] = false;
+        const double ms = std::clamp(double(stamps[1] - stamps[0]) * timestampNs_ * 1e-6, 0.0, 100.0);
+        if (sourceMs_ <= 0) {
+            sourceMs_ = ms;
+            sourceDev_ = 0.1 * ms;
+        } else {
+            sourceDev_ = 0.9 * sourceDev_ + 0.1 * std::abs(ms - sourceMs_);
+            sourceMs_ = 0.9 * sourceMs_ + 0.1 * ms;
+        }
+    }
+}
+
+double FgPlayback::averageBudgetMs() const
+{
+    // Frames that ingest a source picture lose its GPU time; spread over the refreshes per
+    // source picture.
+    const double share = gapMs_ > 0 ? std::min(1.0, refreshMs_ / gapMs_) : 1.0;
+    return std::max(1.0, budgetMs_ - sourceMs_ * share);
+}
+
 double FgPlayback::jobCost(const Job& job, size_t fromStep) const
 {
     const auto& steps = const_cast<fg::FrameInterpolator&>(interpolator_).network().plan().steps;
@@ -65,6 +115,8 @@ void FgPlayback::destroy()
     if (!gpu_) return;
     if (chunkQueries_) vkDestroyQueryPool(gpu_->device(), chunkQueries_, nullptr);
     chunkQueries_ = VK_NULL_HANDLE;
+    if (sourceQueries_) vkDestroyQueryPool(gpu_->device(), sourceQueries_, nullptr);
+    sourceQueries_ = VK_NULL_HANDLE;
     reset();
     gpu_->waitIdle();
     interpolator_.shutdown();
@@ -201,7 +253,7 @@ double FgPlayback::pictureWallMs() const
     if (!measured_) return 0.0;
     double total = 0;
     for (size_t i = 0; i < stepMs_.size(); ++i) total += stepCost(i);
-    return total * (refreshMs_ / budgetMs_);
+    return total * (refreshMs_ / averageBudgetMs());
 }
 
 double FgPlayback::stepCost(size_t step) const { return (step < stepMs_.size() ? stepMs_[step] : 0.3) * factor_; }
@@ -255,6 +307,7 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
         return false;
     }
     const double gap = pts - lastPts_;
+    if (lastSlot_ >= 0 && gap > 1e-4 && gap < 0.5) gapMs_ = gapMs_ <= 0 ? gap * 1000.0 : 0.9 * gapMs_ + 0.1 * gap * 1000.0;
     // Pairs farther apart than half a second (a jump the player did not flag) are not interpolated.
     if (lastSlot_ >= 0 && gap > 1e-4 && gap < 0.5) {
         // At most one picture per display refresh: pictures the display cannot show are not
@@ -385,15 +438,21 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
         }
     }
     readChunkTimes();
-    double spent = 0;
+    readSourceTimes();
+    // A frame that ingested a source picture already spent its GPU time on it.
+    double spent = sourceThisFrame_ ? sourceMs_ + 2.0 * sourceDev_ : 0.0;
+    double network = 0;   // network work recorded in this frame
+    sourceThisFrame_ = false;
     while (!jobs_.empty()) {
         Job& job = jobs_.front();
         const size_t count = net.stepCount();
         if (!job.started) {
             if (profiling_) {
-                // Wall time this job needs: its GPU time at budgetMs_ per refresh.
+                // Wall time this job needs: its GPU time (plus the network work already in this
+                // frame) at the average room per refresh. The source work is already in that
+                // average, as in the live delay (pictureWallMs), so it is not charged again here.
                 const double total = jobCost(job, 0);
-                const double wallSeconds = (total + spent) * (refreshMs_ / budgetMs_) / 1000.0;
+                const double wallSeconds = (total + network) * (refreshMs_ / averageBudgetMs()) / 1000.0;
                 double due = 1e18;
                 for (const auto& e : entries_)
                     if (e.id == job.entry) due = e.time;
@@ -422,16 +481,18 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
                 if (!net.record(frame)) return false;
                 job.step = count;
                 profiling_ = true;
-                spent = budgetMs_;
+                spent = network = budgetMs_;
             }
         }
         if (job.step < count) {
-            // At least one step per frame, then as many as fit the budget.
+            // At least one step per frame (unless the source work took half of it already: a
+            // step longer than the budget would otherwise never run), then as many as fit.
             size_t end = job.step;
             while (end < count) {
                 const double cost = stepCost(end);
-                if (spent > 0 && spent + cost > budgetMs_) break;
+                if (spent + cost > budgetMs_ && (network > 0 || spent >= 0.5 * budgetMs_)) break;
                 spent += cost;
+                network += cost;
                 ++end;
             }
             if (end == job.step) break;   // budget used up

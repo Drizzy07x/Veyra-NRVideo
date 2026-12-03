@@ -11,6 +11,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 }
 
@@ -177,6 +178,7 @@ void V4l2Capture::close()
     fd_ = -1;
     avcodec_free_context(&mjpeg_);
     av_packet_free(&packet_);
+    av_buffer_pool_uninit(&pool_);
 }
 
 bool V4l2Capture::open(const std::string& spec, std::string& error)
@@ -289,6 +291,10 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
         }
         packet_ = av_packet_alloc();
     }
+    if (pixelFormat_ != V4L2_PIX_FMT_MJPEG) {
+        poolStride_ = int((width_ + 63) & ~63u);
+        pool_ = av_buffer_pool_init(size_t(poolStride_) * (height_ + height_ / 2) + 64, nullptr);
+    }
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd_, VIDIOC_STREAMON, &type) != 0) {
         error = std::format("{}: VIDIOC_STREAMON: {}", path, std::strerror(errno));
@@ -336,7 +342,14 @@ V4l2Capture::Result V4l2Capture::read(AVFrame*& out, double& seconds, int timeou
         f->format = AV_PIX_FMT_NV12;
         f->width = int(width_);
         f->height = int(height_);
-        ok = av_frame_get_buffer(f, 64) >= 0;
+        f->buf[0] = pool_ ? av_buffer_pool_get(pool_) : nullptr;
+        ok = f->buf[0] != nullptr;
+        if (ok) {
+            f->data[0] = f->buf[0]->data;
+            f->linesize[0] = poolStride_;
+            f->data[1] = f->data[0] + size_t(poolStride_) * height_;
+            f->linesize[1] = poolStride_;
+        }
         if (ok && pixelFormat_ == V4L2_PIX_FMT_NV12) {
             const uint32_t stride = bytesPerLine_ ? bytesPerLine_ : width_;
             for (uint32_t y = 0; y < height_; ++y) std::memcpy(f->data[0] + size_t(y) * f->linesize[0], data + size_t(y) * stride, width_);
