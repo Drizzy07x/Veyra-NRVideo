@@ -299,6 +299,12 @@ bool PlaybackEngine::handleKey(int key)
     case Qt::Key_F: case Qt::Key_F11: if (fullscreenToggleRequested) fullscreenToggleRequested(); break;
     case Qt::Key_Q: if (quitRequested) quitRequested(); break;
     case Qt::Key_M: setMuted(!muted_); log::info(kComponent, muted_ ? "mute" : "unmute"); break;
+    case Qt::Key_G: { // frame generation: off -> 2X -> 3X -> off
+        const uint32_t next = fg_.multiplier() >= 3 ? 1 : fg_.multiplier() + 1;
+        std::string error;
+        if (!setFrameGeneration(next, error)) log::warn(kComponent, "frame generation: " + error);
+        break;
+    }
     case Qt::Key_9: case Qt::Key_0: case Qt::Key_Minus: case Qt::Key_Plus: case Qt::Key_Equal: {
         const bool up = key == Qt::Key_0 || key == Qt::Key_Plus || key == Qt::Key_Equal;
         setVolume(options_.volume + (up ? 0.05f : -0.05f));
@@ -338,8 +344,13 @@ bool PlaybackEngine::initGpu(gfx::VulkanContext& gpu, std::string& error)
     effects_.setLutResolver(engine::lutResolver());
     if (!ingest_.create(gpu, options_.shaderDir, error) || !effects_.create(gpu, options_.shaderDir, error) ||
         !encode_.create(gpu, (std::filesystem::path(options_.shaderDir) / "ScaleBlit.spv").string(), error) ||
-        !recorder_.create(gpu, options_.shaderDir, error) || !camera_.create(gpu, options_.shaderDir, error))
+        !recorder_.create(gpu, options_.shaderDir, error) || !camera_.create(gpu, options_.shaderDir, error) ||
+        !fg_.create(gpu, options_.shaderDir))
         return false;
+    if (options_.fgMultiplier > 1) {
+        std::string fgError;
+        if (!setFrameGeneration(options_.fgMultiplier, fgError)) log::error(kComponent, "frame generation: " + fgError);
+    }
     effectsDirty_ = displayDirty_ = true;
     if (!options_.recordDirectory.empty()) {
         RecordingOptions r;
@@ -365,6 +376,7 @@ void PlaybackEngine::releaseGpu()
     recorder_.destroy();
     camera_.destroy();
     gpu_->waitIdle();
+    fg_.destroy();
     ingest_.destroy();
     effects_.destroy();
     encode_.destroy();
@@ -382,7 +394,7 @@ void PlaybackEngine::setDisplaySize(uint32_t width, uint32_t height)
 
 bool PlaybackEngine::needsRecord() const
 {
-    return gpu_ && displayW_ && displayH_ && (pending_.has_value() || displayDirty_ || effectsDirty_);
+    return gpu_ && displayW_ && displayH_ && (pending_.has_value() || displayDirty_ || effectsDirty_ || fgNeedsRecord_);
 }
 
 bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
@@ -404,8 +416,17 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             appliedSeekGeneration_ = seekGeneration_;
             clockStarted_ = false;
             pending_.reset(); // a frame from before the seek must not be shown
+            fg_.reset();
         }
-        if (decoder_.info().live && !queue_.empty() && !paused_) {
+        if (fgActive()) {
+            // Frame generation: source frames go to the interpolator ahead of their
+            // time; what is shown is decided in record() by fg_.present().
+            if (!pending_ && !queue_.empty() && fg_.wantsSource() && (!paused_ || !haveFrame_)) {
+                pending_ = std::move(queue_.front());
+                queue_.pop_front();
+                picked = true;
+            }
+        } else if (decoder_.info().live && !queue_.empty() && !paused_) {
             // Live: newest frame now; anything older is late by definition.
             while (!queue_.empty()) {
                 if (pending_) ++dropped_;
@@ -440,7 +461,13 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
                 }
             }
         }
-        if (decoder_.info().live) waitMs = 2;
+        if (fgActive()) {
+            const double untilNext = clockStarted_ ? fg_.nextEntryTime() - mediaTime(now) : 0.0;
+            fgNeedsRecord_ = pending_.has_value() || (!paused_ && (fg_.working() || (fg_.hasEntries() && untilNext <= 0.0)));
+            if (paused_) waitMs = 20;
+            else if (fg_.working() || pending_) waitMs = 1;   // the network advances one piece per frame
+            else waitMs = std::clamp(int(untilNext * 1000.0), 1, 20);
+        } else if (decoder_.info().live) waitMs = 2;
         else if (!paused_) {
             if (queue_.empty()) waitMs = ended ? 50 : 2; // decoder behind: poll briefly
             else if (clockStarted_)
@@ -462,6 +489,14 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
         statsLine_ = std::format("{:.1f} fps shown · {:.1f} frames/s drawn · {} dropped · ingest {:.2f} ms · effects {:.2f} ms",
             shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds, dropped_,
             shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0);
+        if (fgActive()) {
+            const auto& st = fg_.stats();
+            const double generated = double(st.generated - fgGeneratedSeen_) / windowSeconds;
+            statsLine_ += std::format(" · FG {}X {:.1f} generated/s, {} late", fg_.multiplier(), generated, st.late);
+            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total)", fg_.multiplier(), generated, st.late));
+            fgGeneratedSeen_ = st.generated;
+            fgLateSeen_ = st.late;
+        }
         log::info(kComponent, std::format("pts={:.2f}s shown={:.1f}/s drawn={:.1f}/s dropped={} ingest={:.2f}ms/frame "
             "effects={:.2f}ms (CPU record)", currentPts_, shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds,
             dropped_, shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0));
@@ -486,6 +521,10 @@ void PlaybackEngine::framePresented()
 void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
 {
     if (!gpu_ || !display.valid()) return;
+    if (fgActive()) {
+        recordFrameGeneration(frame, display);
+        return;
+    }
     const auto now = Clock::now();
     VkCommandBuffer cmd = frame.cmd;
     bool newFrame = false;
@@ -571,6 +610,147 @@ void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
     recorder_.record(frame, display); // what is presented, only while recording
     camera_.record(frame, display);   // only while the virtual camera is on
     displayDirty_ = false;
+}
+
+bool PlaybackEngine::setFrameGeneration(uint32_t multiplier, std::string& error)
+{
+    if (multiplier > 1 && decoder_.info().live) {
+        error = "frame generation needs a file: a live source has no frames ahead of the shown one";
+        return false;
+    }
+    if (!fg_.setMultiplier(multiplier, error)) return false;
+    options_.fgMultiplier = multiplier;
+    historyReset_ = true;
+    clockStarted_ = false; // re-anchor on the next picture shown
+    displayDirty_ = true;
+    requestRender();
+    return true;
+}
+
+void PlaybackEngine::setRefreshRate(double hz)
+{
+    // Leave about 2.5 ms of each refresh for the rest of the frame (ingest, effects, Qt Quick).
+    fg_.setRefresh(hz, 2.5);
+}
+
+// Ingest + effects for pending_ into working_ / the effect chain (frame generation path).
+bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_point now, double& pts, bool& discontinuity)
+{
+    (void)now;
+    media::DecodedFrame next = std::move(*pending_);
+    pending_.reset();
+    engine::YuvPlanesView planes;
+    if (!engine::describeFrame(*next.frame, planes)) {
+        log::error(kComponent, "decoded frame has no upload layout");
+        return false;
+    }
+    if (!working_.valid() || working_.width != planes.width || working_.height != planes.height) {
+        gpu_->waitIdle();
+        gpu_->destroyImage(working_);
+        historyReset_ = true;
+        gpu_->createImage2D(planes.width, planes.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, working_, "working-rgba16f");
+        const AVRational sar = next.frame->sample_aspect_ratio;
+        const double sarValue = sar.num > 0 && sar.den > 0 ? double(sar.num) / sar.den : 1.0;
+        frameAspect_ = double(planes.width) * sarValue / planes.height;
+    }
+    const auto t0 = Clock::now();
+    if (!working_.valid() || !ingest_.record(frame, planes, next.color, working_)) return false;
+    ingestMsWindow_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    pts = next.ptsSeconds;
+    discontinuity = next.discontinuity;
+    return true;
+}
+
+void PlaybackEngine::blitToDisplay(const gfx::CommandFrame& frame, gfx::Image& source, gfx::Image& display)
+{
+    // Linear working colour -> sRGB-encoded RGBA8 at the display size, 1-LSB dither.
+    gfx::VulkanContext::transition(frame.cmd, display, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    const float c[8] = {std::bit_cast<float>(source.width), std::bit_cast<float>(source.height),
+        std::bit_cast<float>(display.width), std::bit_cast<float>(display.height), 1.0f, 1.0f / 255.0f, 0, 0};
+    const gfx::PassResource r[] = {gfx::PassResource::srv(0, source.view), gfx::PassResource::uav(0, display.view)};
+    encode_.dispatch(frame, r, c, sizeof(c), (display.width + 15) / 16, (display.height + 15) / 16);
+}
+
+void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::Image& display)
+{
+    const auto now = Clock::now();
+    VkCommandBuffer cmd = frame.cmd;
+    if (pending_) {
+        double pts = 0;
+        bool discontinuity = false;
+        if (ingestPending(frame, now, pts, discontinuity)) {
+            if (effectsDirty_) {
+                if (lutReload_) effects_.invalidateLut();
+                lutReload_ = false;
+                effects_.setSettings(pendingEffects_);
+                effectsDirty_ = false;
+            }
+            const auto t0 = Clock::now();
+            const bool reset = historyReset_ || discontinuity;
+            effects_.setFrameInfo(++frameSerial_, pts * 1000.0, reset);
+            gfx::Image* result = effects_.record(frame, working_, display.width, display.height, reset);
+            historyReset_ = false;
+            if (!result) {
+                log::error(kComponent, "effect chain failed; effects off");
+                pendingEffects_ = {};
+                effects_.setSettings(pendingEffects_);
+                result = &working_;
+                gfx::VulkanContext::transition(cmd, working_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            effectsMsWindow_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::string error;
+            if (discontinuity) clockStarted_ = false; // loop wrap: re-anchor on the first picture after it
+            if (!fg_.addSource(frame, *result, pts, reset, error)) {
+                log::error(kComponent, "frame generation off: " + error);
+                std::string ignored;
+                fg_.setMultiplier(1, ignored);
+                options_.fgMultiplier = 1;
+            }
+        }
+    }
+    if (!fg_.work(frame, clockStarted_ ? mediaTime(now) : fg_.firstEntryTime())) {
+        log::error(kComponent, "frame generation off: network recording failed");
+        std::string ignored;
+        fg_.setMultiplier(1, ignored);
+        options_.fgMultiplier = 1;
+    }
+    double pts = 0;
+    gfx::Image* picture = nullptr;
+    if (!paused_ || !haveFrame_) {
+        const double mediaNow = clockStarted_ ? mediaTime(now) : fg_.firstEntryTime();
+        picture = fg_.present(frame, mediaNow, pts);
+    }
+    if (picture) {
+        if (!clockStarted_) {
+            clockStarted_ = true;
+            anchorPts_ = pts;
+            anchorTime_ = now;
+        }
+        haveFrame_ = true;
+        currentPts_ = pts;
+        ++shown_;
+        ++shownWindow_;
+        blitToDisplay(frame, *picture, display);
+    } else if (haveFrame_ && displayDirty_ && fg_.current()) {
+        blitToDisplay(frame, *fg_.current(), display);
+    } else if (!haveFrame_) {
+        gfx::VulkanContext::transition(cmd, display, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, display.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    }
+    gfx::VulkanContext::transition(cmd, display, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (picture || displayDirty_) {
+        recorder_.record(frame, display);
+        camera_.record(frame, display);
+    }
+    displayDirty_ = false;
+    fgNeedsRecord_ = false;
 }
 
 bool PlaybackEngine::startRecording(const RecordingOptions& options, std::string& error)

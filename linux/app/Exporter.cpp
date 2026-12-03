@@ -385,7 +385,7 @@ bool runExport(const ExportOptions& options, std::string& error)
                 }
             }
             if (reset) interpolator.reset();
-            recorded = interpolator.push(cmd, *result);
+            recorded = interpolator.push(cmd, *result) >= 0;
             if (interpolator.hasPair()) {
                 for (uint32_t j = 1; j < fgMultiplier && recorded && ok; ++j) {
                     const float t = float(j) / float(fgMultiplier);

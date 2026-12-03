@@ -68,7 +68,8 @@ void usage()
         "  --encoder <name>      av1_vaapi, libsvtav1, libopenh264, libvpx-vp9, ffv1 (default: first that works)\n"
         "  --quality <q>         encoder CRF / QP (default per encoder)\n"
         "  --size <WxH>          export size (NIS scales when --nis is on, else bilinear)\n"
-        "  --fg <2|3>            frame generation (RIFE): 2 or 3 pictures per source frame\n"
+        "  --fg <2|3>            frame generation (RIFE): 2 or 3 pictures per source frame (export and\n"
+        "                        file playback; G cycles off/2X/3X while playing)\n"
         "  --fg-model <file>     RIFE model (default rife_v4.26.onnx for 2X, rife_v4.22_lite.onnx for 3X)\n"
         "  --record <dir>        record the presented picture and sound into <dir> (R toggles)\n"
         "  --record-encoder <n>  av1_vaapi, libsvtav1, libopenh264, libvpx-vp9 (default: first that works)\n"
@@ -258,6 +259,7 @@ int main(int argc, char** argv)
     }
     if (!logPath.empty()) log::openFile(logPath);
     options.shaderDir = shaderDir();
+    options.fgMultiplier = fgMultiplier;
     log::info("app", std::string("Veyra ") + VEYRA_DISPLAY_VERSION + " linux shaders=" + options.shaderDir);
 
     if (selftest) return app::runSelfTest(options.shaderDir, options.validation);

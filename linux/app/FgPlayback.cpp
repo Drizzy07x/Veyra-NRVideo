@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "app/FgPlayback.h"
+
+#include "common/Log.h"
+
+#include <algorithm>
+#include <format>
+#include <numeric>
+
+namespace veyra::lnx::app {
+namespace {
+constexpr const char* kComponent = "fg-play";
+}
+
+bool FgPlayback::create(gfx::VulkanContext& gpu, const std::string& shaderDir)
+{
+    gpu_ = &gpu;
+    shaderDir_ = shaderDir;
+    return true;
+}
+
+void FgPlayback::destroy()
+{
+    if (!gpu_) return;
+    reset();
+    gpu_->waitIdle();
+    interpolator_.shutdown();
+    for (auto& image : outputs_) gpu_->destroyImage(image);
+    outputs_.clear();
+    outputBusy_.clear();
+    gpu_->destroyImage(realPicture_);
+    shown_ = nullptr;
+    shownImage_ = -1;
+    gpu_ = nullptr;
+}
+
+bool FgPlayback::setMultiplier(uint32_t multiplier, std::string& error)
+{
+    if (multiplier != 1 && multiplier != 2 && multiplier != 3) {
+        error = "frame generation multiplier must be 1, 2 or 3";
+        return false;
+    }
+    if (multiplier == multiplier_) return true;
+    std::filesystem::path model;
+    if (multiplier > 1) {
+        model = fg::locateRifeModel(multiplier > 2 ? "rife_v4.22_lite.onnx" : "rife_v4.26.onnx");
+        if (model.empty()) {
+            error = "RIFE model not found (see docs/LINUX.md, Frame generation)";
+            return false;
+        }
+    }
+    reset();
+    if (model != model_ && gpu_) {
+        gpu_->waitIdle();
+        interpolator_.shutdown();
+    }
+    multiplier_ = multiplier;
+    model_ = model;
+    log::info(kComponent, multiplier > 1 ? std::format("frame generation {}X ({})", multiplier, model.filename().string())
+                                         : std::string("frame generation off"));
+    return true;
+}
+
+bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
+{
+    if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height &&
+        outputs_.size() >= kAhead * (multiplier_ - 1) + 2)
+        return true;
+    reset();
+    gpu_->waitIdle();
+    interpolator_.shutdown();
+    for (auto& image : outputs_) gpu_->destroyImage(image);
+    gpu_->destroyImage(realPicture_);
+    shown_ = nullptr;
+    shownImage_ = -1;
+    fg::InterpolatorConfig config;
+    config.model = model_;
+    config.width = width;
+    config.height = height;
+    if (!interpolator_.initialize(*gpu_, shaderDir_, config, error)) return false;
+    // In-between pictures of kAhead pairs, plus the shown one, plus one being written.
+    outputs_.assign(kAhead * (multiplier_ - 1) + 2, gfx::Image{});
+    outputBusy_.assign(outputs_.size(), false);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    for (auto& image : outputs_)
+        if (!gpu_->createImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, usage, image, "fg-generated")) {
+            error = "frame generation images";
+            return false;
+        }
+    if (!gpu_->createImage2D(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, usage, realPicture_, "fg-source")) {
+        error = "frame generation images";
+        return false;
+    }
+    // Until the first run is measured: the plan's work, scaled to about 26 ms for
+    // 46 GMAC + 240 MB of fp16 traffic (rife_v4.26 at 1920x1088, RX 7700).
+    const auto& steps = interpolator_.network().plan().steps;
+    stepMs_.resize(steps.size());
+    for (size_t i = 0; i < steps.size(); ++i)
+        stepMs_[i] = double(steps[i].macs) / 2.5e9 + double(steps[i].out.count()) * 6.0 / 4.0e8 + 0.01;
+    profiling_ = measured_ = false;
+    return true;
+}
+
+void FgPlayback::reset()
+{
+    entries_.clear();
+    jobs_.clear();
+    for (size_t i = 0; i < outputBusy_.size(); ++i) outputBusy_[i] = int(i) == shownImage_;
+    lastSlot_ = -1;
+    interpolator_.reset();
+}
+
+int FgPlayback::takeImage()
+{
+    for (size_t i = 0; i < outputBusy_.size(); ++i)
+        if (!outputBusy_[i]) {
+            outputBusy_[i] = true;
+            return int(i);
+        }
+    return -1;
+}
+
+void FgPlayback::releaseImage(int index)
+{
+    if (index >= 0 && index != shownImage_ && size_t(index) < outputBusy_.size()) outputBusy_[size_t(index)] = false;
+}
+
+double FgPlayback::stepCost(size_t step) const { return step < stepMs_.size() ? stepMs_[step] : 0.3; }
+
+void FgPlayback::setRefresh(double hz, double reserveMs)
+{
+    refreshMs_ = hz > 1 ? 1000.0 / hz : 1000.0 / 60.0;
+    budgetMs_ = std::clamp(refreshMs_ - reserveMs, 2.0, 14.0);
+}
+
+void FgPlayback::dropEntry(uint64_t id)
+{
+    for (auto it = entries_.begin(); it != entries_.end(); ++it)
+        if (it->id == id) {
+            releaseImage(it->image);
+            entries_.erase(it);
+            ++stats_.late;
+            return;
+        }
+}
+
+bool FgPlayback::wantsSource() const
+{
+    if (!enabled()) return false;
+    uint32_t ahead = 0;
+    for (const auto& e : entries_) ahead += e.real ? 1 : 0;
+    return ahead < kAhead;
+}
+
+bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& picture, double pts, bool discontinuity, std::string& error)
+{
+    if (!ensure(picture.width, picture.height, error)) return false;
+    if (discontinuity) reset();
+    const int slot = interpolator_.push(frame, picture);
+    if (slot < 0) {
+        error = "frame generation: pack failed";
+        return false;
+    }
+    const double gap = pts - lastPts_;
+    // Pairs farther apart than half a second (a jump the player did not flag) are not interpolated.
+    if (lastSlot_ >= 0 && gap > 1e-4 && gap < 0.5) {
+        for (uint32_t j = 1; j < multiplier_; ++j) {
+            const int image = takeImage();
+            if (image < 0) break;
+            Entry e;
+            e.time = lastPts_ + gap * double(j) / double(multiplier_);
+            e.real = false;
+            e.image = image;
+            e.ready = false;
+            e.id = nextId_++;
+            Job job;
+            job.earlier = lastSlot_;
+            job.later = slot;
+            job.t = float(j) / float(multiplier_);
+            job.image = image;
+            job.entry = e.id;
+            entries_.push_back(e);
+            jobs_.push_back(job);
+        }
+    }
+    Entry real;
+    real.time = pts;
+    real.slot = slot;
+    real.id = nextId_++;
+    entries_.push_back(real);
+    lastSlot_ = slot;
+    lastPts_ = pts;
+    return true;
+}
+
+bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
+{
+    auto& net = interpolator_.network();
+    if (profiling_ && !measured_) {
+        std::vector<double> ms;
+        if (net.pollStepTimings(ms) && ms.size() == stepMs_.size()) {
+            stepMs_ = ms;
+            measured_ = true;
+            net.setProfiling(false);
+            log::info(kComponent, std::format("{} measured {:.2f} ms per picture; budget {:.1f} ms per frame",
+                interpolator_.modelName(), std::accumulate(ms.begin(), ms.end(), 0.0), budgetMs_));
+        }
+    }
+    double spent = 0;
+    while (!jobs_.empty()) {
+        Job& job = jobs_.front();
+        const size_t count = net.stepCount();
+        if (!job.started) {
+            if (profiling_) {
+                // Wall time this job needs: its GPU time at budgetMs_ per refresh.
+                double total = 0;
+                for (size_t i = 0; i < count; ++i) total += stepCost(i);
+                const double wallSeconds = (total + spent) * (refreshMs_ / budgetMs_) / 1000.0;
+                double due = 1e18;
+                for (const auto& e : entries_)
+                    if (e.id == job.entry) due = e.time;
+                if (mediaNow + wallSeconds > due) {
+                    dropEntry(job.entry);
+                    jobs_.pop_front();
+                    continue;
+                }
+            }
+            if (!interpolator_.beginGenerate(frame, job.earlier, job.later, job.t)) return false;
+            job.started = true;
+            job.step = 0;
+            if (!profiling_) {
+                // First run: all steps in this frame with GPU timestamps (one longer frame, once).
+                net.setProfiling(true);
+                if (!net.record(frame)) return false;
+                job.step = count;
+                profiling_ = true;
+                spent = budgetMs_;
+            }
+        }
+        if (job.step < count) {
+            // At least one step per frame, then as many as fit the budget.
+            size_t end = job.step;
+            while (end < count) {
+                const double cost = stepCost(end);
+                if (spent > 0 && spent + cost > budgetMs_) break;
+                spent += cost;
+                ++end;
+            }
+            if (end == job.step) break;   // budget used up
+            if (!net.recordSteps(frame, job.step, end)) return false;
+            job.step = end;
+        }
+        if (job.step < count) break;
+        if (!interpolator_.finishGenerate(frame, job.later, outputs_[size_t(job.image)])) return false;
+        for (auto& e : entries_)
+            if (e.id == job.entry) e.ready = true;
+        jobs_.pop_front();
+        if (spent >= budgetMs_) break;
+    }
+    return true;
+}
+
+gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow, double& pts)
+{
+    // The newest due entry that is ready; older due entries are passed over.
+    int chosen = -1;
+    for (size_t i = 0; i < entries_.size() && entries_[i].time <= mediaNow; ++i)
+        if (entries_[i].ready) chosen = int(i);
+    if (chosen < 0) return nullptr;
+    for (int i = 0; i < chosen; ++i) {
+        const Entry& e = entries_.front();
+        if (!e.real) {
+            if (!e.ready) {
+                ++stats_.late;
+                std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id; });
+            }
+            releaseImage(e.image);
+        }
+        entries_.pop_front();
+    }
+    const Entry e = entries_.front();
+    entries_.pop_front();
+    const int previous = shownImage_;
+    if (e.real) {
+        if (!interpolator_.slotPicture(frame, e.slot, realPicture_)) return nullptr;
+        shown_ = &realPicture_;
+        shownImage_ = -1;
+    } else {
+        shown_ = &outputs_[size_t(e.image)];
+        shownImage_ = e.image;
+        ++stats_.generated;
+    }
+    if (previous >= 0 && previous != shownImage_) outputBusy_[size_t(previous)] = false;
+    pts = e.time;
+    return shown_;
+}
+
+} // namespace veyra::lnx::app

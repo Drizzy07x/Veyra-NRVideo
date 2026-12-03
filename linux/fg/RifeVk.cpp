@@ -300,9 +300,9 @@ struct RifeNet::Impl {
         return false;
     }
 
-    bool record(const gfx::CommandFrame& frame)
+    bool record(const gfx::CommandFrame& frame, size_t begin, size_t end)
     {
-        if (!ok) return false;
+        if (!ok || begin > end || end > plan.steps.size()) return false;
         VkCommandBuffer cmd = frame.cmd;
         if (!constantsUploaded) {
             const VkBufferCopy copy{0, 0, VkDeviceSize(plan.constants.size()) * 4};
@@ -310,12 +310,12 @@ struct RifeNet::Impl {
             memoryBarrier(cmd);
             constantsUploaded = true;
         }
-        const bool timing = profiling && queries;
+        const bool timing = profiling && queries && begin == 0 && end == plan.steps.size();
         if (timing) {
             vkCmdResetQueryPool(cmd, queries, 0, queryCount);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, 0);
         }
-        for (size_t i = 0; i < plan.steps.size(); ++i) {
+        for (size_t i = begin; i < end; ++i) {
             if (!dispatchStep(frame, plan.steps[i])) {
                 log::error(kComponent, std::format("dispatch failed at step {} ({})", i, plan.steps[i].name));
                 return false;
@@ -327,12 +327,12 @@ struct RifeNet::Impl {
         return true;
     }
 
-    bool stamps(std::vector<uint64_t>& out) const
+    bool stamps(std::vector<uint64_t>& out, bool wait = true) const
     {
         if (!profiled || !queries) return false;
         out.resize(queryCount);
         return vkGetQueryPoolResults(context->device(), queries, 0, queryCount, out.size() * 8, out.data(), 8,
-                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS;
+                   VK_QUERY_RESULT_64_BIT | (wait ? VK_QUERY_RESULT_WAIT_BIT : 0)) == VK_SUCCESS;
     }
 };
 
@@ -362,7 +362,9 @@ const Plan& RifeNet::plan() const { return impl_->plan; }
 const std::string& RifeNet::modelName() const { return impl_->modelName; }
 VkBuffer RifeNet::inputBuffer() const { return impl_->ok ? impl_->input.buffer : VK_NULL_HANDLE; }
 VkBuffer RifeNet::outputBuffer() const { return impl_->ok ? impl_->output.buffer : VK_NULL_HANDLE; }
-bool RifeNet::record(const gfx::CommandFrame& frame) { return impl_->record(frame); }
+bool RifeNet::record(const gfx::CommandFrame& frame) { return impl_->record(frame, 0, impl_->plan.steps.size()); }
+bool RifeNet::recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end) { return impl_->record(frame, begin, end); }
+size_t RifeNet::stepCount() const { return impl_->plan.steps.size(); }
 
 void RifeNet::setProfiling(bool enabled)
 {
@@ -407,6 +409,16 @@ bool RifeNet::readStepTimings(std::vector<double>& stepMs)
     stepMs.clear();
     std::vector<uint64_t> stamps;
     if (!m.stamps(stamps)) return false;
+    for (size_t i = 0; i + 1 < stamps.size(); ++i) stepMs.push_back(double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6);
+    return true;
+}
+
+bool RifeNet::pollStepTimings(std::vector<double>& stepMs)
+{
+    Impl& m = *impl_;
+    std::vector<uint64_t> stamps;
+    if (!m.stamps(stamps, false)) return false;
+    stepMs.clear();
     for (size_t i = 0; i + 1 < stamps.size(); ++i) stepMs.push_back(double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6);
     return true;
 }

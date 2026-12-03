@@ -10,6 +10,7 @@ namespace veyra::lnx::fg {
 namespace {
 
 constexpr const char* kComponent = "fg";
+constexpr VkDeviceSize kFlagsStride = 256;  // RifeShotChange writes 20 bytes; 256 meets any storage offset alignment
 
 void bufferBarrier(VkCommandBuffer cmd)
 {
@@ -48,16 +49,18 @@ bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::strin
     }
     const VkDeviceSize planeBytes = VkDeviceSize(paddedW_) * paddedH_ * 4 * 3;
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    // work: two 128x72 luma pictures + 32 block errors (RifeShotChange.hlsl); flags: cut, median, cut count.
-    if (!context.createBuffer(planeBytes, usage, false, planes_[0], "fg-planes-0") ||
-        !context.createBuffer(planeBytes, usage, false, planes_[1], "fg-planes-1") ||
-        !context.createBuffer((2 * 128 * 72 + 32) * 4, usage, false, work_, "fg-shot-work") ||
-        !context.createBuffer(32, usage, false, flags_, "fg-shot-flags")) {
+    bool ok = true;
+    for (uint32_t s = 0; s < kSlots && ok; ++s) ok = context.createBuffer(planeBytes, usage, false, planes_[s], "fg-planes");
+    // work: two 128x72 luma pictures + 32 block errors (RifeShotChange.hlsl).
+    ok = ok && context.createBuffer((2 * 128 * 72 + 32) * 4, usage, false, work_, "fg-shot-work") &&
+         context.createBuffer(kFlagsStride * (kSlots + 1), usage, false, flags_, "fg-shot-flags");
+    if (!ok) {
         error = "frame generation buffers";
         shutdown();
         return false;
     }
-    frames_ = 0;
+    newest_ = -1;
+    frames_ = pushes_ = 0;
     log::info(kComponent, std::format("{} ready for {}x{} (network {}x{})", net_.modelName(), config.width, config.height, paddedW_, paddedH_));
     return true;
 }
@@ -69,53 +72,88 @@ void FrameInterpolator::shutdown()
     pack_.destroy();
     unpack_.destroy();
     shot_.destroy();
-    for (auto* b : {&planes_[0], &planes_[1], &work_, &flags_}) context_->destroyBuffer(*b);
+    for (auto& b : planes_) context_->destroyBuffer(b);
+    context_->destroyBuffer(work_);
+    context_->destroyBuffer(flags_);
     frames_ = 0;
+    newest_ = -1;
 }
 
-bool FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& picture)
+int FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& picture)
 {
-    if (!ready() || picture.width != config_.width || picture.height != config_.height) return false;
-    const uint32_t next = 1 - newest_;
+    if (!ready() || picture.width != config_.width || picture.height != config_.height) return -1;
+    const int slot = int((uint32_t(newest_ + 1)) % kSlots);
+    const VkBuffer planes = planes_[slot].buffer;
+    if (pushes_ == 0) {
+        // The "always cut" record that slotPicture() reads.
+        vkCmdFillBuffer(frame.cmd, flags_.buffer, kFlagsStride * kSlots, kFlagsStride, 1);
+    }
     const uint32_t c[4] = {config_.width, config_.height, paddedW_, paddedH_};
-    const gfx::PassResource rp[] = {gfx::PassResource::srv(0, picture.view), gfx::PassResource::uavBuffer(0, planes_[next].buffer)};
-    if (!pack_.dispatch(frame, rp, c, sizeof(c), (paddedW_ + 15) / 16, (paddedH_ + 15) / 16)) return false;
+    const gfx::PassResource rp[] = {gfx::PassResource::srv(0, picture.view), gfx::PassResource::uavBuffer(0, planes)};
+    if (!pack_.dispatch(frame, rp, c, sizeof(c), (paddedW_ + 15) / 16, (paddedH_ + 15) / 16)) return -1;
     bufferBarrier(frame.cmd);
-    // Shot change between the previous and this picture: luma -> block matching -> median.
+    // Shot change between the previous push and this one: luma -> block matching -> median.
     // Threshold 0.07: continuous pairs stay below 0.043, cuts reach 0.12-0.13 (RifeShotChange.hlsl).
-    const gfx::PassResource rs[] = {gfx::PassResource::uavBuffer(0, planes_[next].buffer), gfx::PassResource::uavBuffer(1, work_.buffer),
-        gfx::PassResource::uavBuffer(2, flags_.buffer)};
+    const uint32_t luma = pushes_ & 1;
+    const gfx::PassResource rs[] = {gfx::PassResource::uavBuffer(0, planes), gfx::PassResource::uavBuffer(1, work_.buffer),
+        gfx::PassResource::uavBuffer(2, flags_.buffer, kFlagsStride * VkDeviceSize(slot), kFlagsStride)};
     for (uint32_t mode = 0; mode < 3; ++mode) {
-        const uint32_t sc[8] = {config_.width, config_.height, paddedW_, paddedH_, mode, next, frames_ > 0 ? 1u : 0u, bits(config_.cutThreshold)};
-        if (!shot_.dispatch(frame, rs, sc, sizeof(sc), mode == 0 ? (128 * 72 + 255) / 256 : mode == 1 ? 32 : 1, 1, 1)) return false;
+        const uint32_t sc[8] = {config_.width, config_.height, paddedW_, paddedH_, mode, luma, frames_ > 0 ? 1u : 0u, bits(config_.cutThreshold)};
+        if (!shot_.dispatch(frame, rs, sc, sizeof(sc), mode == 0 ? (128 * 72 + 255) / 256 : mode == 1 ? 32 : 1, 1, 1)) return -1;
         bufferBarrier(frame.cmd);
     }
-    newest_ = next;
+    newest_ = slot;
+    ++pushes_;
     if (frames_ < 2) ++frames_;
+    return slot;
+}
+
+bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlier, int later, float t)
+{
+    if (!ready() || earlier < 0 || later < 0 || earlier >= int(kSlots) || later >= int(kSlots)) return false;
+    VkCommandBuffer cmd = frame.cmd;
+    // Network input [1, 7, H, W]: earlier planes, later planes, timestep plane.
+    const VkDeviceSize planeBytes = VkDeviceSize(paddedW_) * paddedH_ * 4;
+    const VkBufferCopy a{0, 0, planeBytes * 3}, b{0, planeBytes * 3, planeBytes * 3};
+    vkCmdCopyBuffer(cmd, planes_[earlier].buffer, net_.inputBuffer(), 1, &a);
+    vkCmdCopyBuffer(cmd, planes_[later].buffer, net_.inputBuffer(), 1, &b);
+    vkCmdFillBuffer(cmd, net_.inputBuffer(), planeBytes * 6, planeBytes, bits(t));
+    bufferBarrier(cmd);
     return true;
 }
 
-bool FrameInterpolator::generate(const gfx::CommandFrame& frame, float t, gfx::Image& output)
+bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output)
 {
-    if (!ready() || !hasPair() || output.width != config_.width || output.height != config_.height) return false;
+    if (output.width != config_.width || output.height != config_.height) return false;
     VkCommandBuffer cmd = frame.cmd;
-    // Network input [1, 7, H, W]: previous planes, newest planes, timestep plane.
-    const VkDeviceSize planeBytes = VkDeviceSize(paddedW_) * paddedH_ * 4;
-    const VkBufferCopy previous{0, 0, planeBytes * 3}, newest{0, planeBytes * 3, planeBytes * 3};
-    vkCmdCopyBuffer(cmd, planes_[1 - newest_].buffer, net_.inputBuffer(), 1, &previous);
-    vkCmdCopyBuffer(cmd, planes_[newest_].buffer, net_.inputBuffer(), 1, &newest);
-    vkCmdFillBuffer(cmd, net_.inputBuffer(), planeBytes * 6, planeBytes, bits(t));
-    bufferBarrier(cmd);
-    if (!net_.record(frame)) return false;
     gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     const uint32_t c[4] = {config_.width, config_.height, paddedW_, paddedH_};
-    const gfx::PassResource ru[] = {gfx::PassResource::uavBuffer(0, net_.outputBuffer()), gfx::PassResource::uavBuffer(1, planes_[newest_].buffer),
-        gfx::PassResource::uavBuffer(2, flags_.buffer), gfx::PassResource::uav(3, output.view)};
+    const gfx::PassResource ru[] = {gfx::PassResource::uavBuffer(0, generated), gfx::PassResource::uavBuffer(1, planes_[slot].buffer),
+        gfx::PassResource::uavBuffer(2, flags_.buffer, flagsOffset, kFlagsStride), gfx::PassResource::uav(3, output.view)};
     if (!unpack_.dispatch(frame, ru, c, sizeof(c), (config_.width + 15) / 16, (config_.height + 15) / 16)) return false;
     gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     return true;
+}
+
+bool FrameInterpolator::finishGenerate(const gfx::CommandFrame& frame, int later, gfx::Image& output)
+{
+    if (!ready() || later < 0 || later >= int(kSlots)) return false;
+    return unpack(frame, net_.outputBuffer(), later, kFlagsStride * VkDeviceSize(later), output);
+}
+
+bool FrameInterpolator::slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output)
+{
+    if (!ready() || slot < 0 || slot >= int(kSlots)) return false;
+    return unpack(frame, planes_[slot].buffer, slot, kFlagsStride * kSlots, output);
+}
+
+bool FrameInterpolator::generate(const gfx::CommandFrame& frame, float t, gfx::Image& output)
+{
+    if (!hasPair()) return false;
+    const int later = newest_, earlier = int((uint32_t(newest_) + kSlots - 1) % kSlots);
+    return beginGenerate(frame, earlier, later, t) && net_.record(frame) && finishGenerate(frame, later, output);
 }
 
 } // namespace veyra::lnx::fg

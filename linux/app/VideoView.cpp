@@ -4,6 +4,7 @@
 #include "common/Log.h"
 
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 
@@ -48,6 +49,10 @@ void VideoView::itemChange(ItemChange change, const ItemChangeData& value)
             beforeRendering_ = connect(w, &QQuickWindow::beforeRendering, this, &VideoView::onBeforeRendering,
                 Qt::DirectConnection);
             frameSwapped_ = connect(w, &QQuickWindow::frameSwapped, this, &VideoView::onFrameSwapped, Qt::DirectConnection);
+            if (s_engine && w->screen()) {
+                s_engine->setRefreshRate(w->screen()->refreshRate());
+                log::info(kComponent, std::format("screen refresh {:.1f} Hz", w->screen()->refreshRate()));
+            }
             wake();
         }
     }

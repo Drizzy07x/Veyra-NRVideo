@@ -1,0 +1,126 @@
+#pragma once
+
+// Frame generation during file playback (RIFE, fg/FrameInterpolator).
+//
+// One RIFE run costs more than a display refresh (about 26 ms at 1920x1088 on
+// an RX 7700), and the network shares the GPU queue with Qt Quick. So:
+//   - the player hands source pictures over ahead of their time (the decoder
+//     already runs ahead); each one is packed into the interpolator ring and
+//     its m-1 in-between pictures become jobs scheduled between the two
+//     source times;
+//   - work() runs the network a few steps per frame, within a millisecond
+//     budget measured against the per-step GPU times (profiled once on the
+//     first job, estimated from the plan until then);
+//   - present() returns the newest picture that is due and ready. A generated
+//     picture that is not ready when the next one is due is skipped and
+//     counted (late); source pictures are always ready, so playback never
+//     waits for the network.
+// Bounded: at most kAhead source pictures are scheduled beyond the one shown,
+// which keeps every referenced ring slot alive (FrameInterpolator::kSlots).
+// Live sources are not interpolated (B must really arrive before the pictures
+// between A and B exist; a live source has no frames ahead).
+
+#include "fg/FrameInterpolator.h"
+#include "gfx/VulkanContext.h"
+
+#include <deque>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace veyra::lnx::app {
+
+struct FgPlaybackStats {
+    uint64_t generated = 0;   // in-between pictures shown
+    uint64_t late = 0;        // in-between pictures skipped (not ready in time)
+    uint64_t cuts = 0;        // not used yet (the cut test runs on the GPU)
+};
+
+class FgPlayback {
+public:
+    // Source pictures scheduled beyond the shown one. Every one of them, plus the one before
+    // the first (the earlier picture of the next job), plus the one being pushed, needs a
+    // ring slot of its own.
+    static constexpr uint32_t kAhead = 3;
+    static_assert(kAhead + 2 <= fg::FrameInterpolator::kSlots);
+
+    bool create(gfx::VulkanContext& gpu, const std::string& shaderDir);
+    void destroy();
+
+    // 1 = off; 2 or 3 pictures per source frame. The model file is located like the export's.
+    bool setMultiplier(uint32_t multiplier, std::string& error);
+    uint32_t multiplier() const { return multiplier_; }
+    bool enabled() const { return multiplier_ > 1; }
+    // Display refresh: each frame gets the refresh interval minus `reserveMs` of network work.
+    void setRefresh(double hz, double reserveMs);
+
+    // Seek / new stream / loop wrap / size change: drop the schedule and start new pairs.
+    void reset();
+
+    // Producer: room for another source picture ahead of the shown one?
+    bool wantsSource() const;
+    // `picture`: linear RGBA16F (the effect chain result), SHADER_READ_ONLY_OPTIMAL.
+    bool addSource(const gfx::CommandFrame& frame, const gfx::Image& picture, double pts, bool discontinuity, std::string& error);
+    // Worker: network steps for at most the budget of estimated GPU time. A job that
+    // cannot finish before its picture is due (at `mediaNow` + frames needed x refresh)
+    // is not started: its picture is dropped (late) and the next job runs instead.
+    bool work(const gfx::CommandFrame& frame, double mediaNow);
+    bool working() const { return !jobs_.empty(); }
+
+    // Consumer: the newest picture due at `mediaNow` that is ready, written into an image
+    // of the picture size (SHADER_READ_ONLY_OPTIMAL); nullptr when the shown picture stays.
+    gfx::Image* present(const gfx::CommandFrame& frame, double mediaNow, double& pts);
+    gfx::Image* current() { return shown_; }      // last presented picture (redraws)
+    bool hasEntries() const { return !entries_.empty(); }
+    double firstEntryTime() const { return entries_.empty() ? 0.0 : entries_.front().time; }
+    double nextEntryTime() const { return entries_.empty() ? 1e18 : entries_.front().time; }
+    const FgPlaybackStats& stats() const { return stats_; }
+    std::string modelName() const { return interpolator_.ready() ? interpolator_.modelName() : std::string(); }
+
+private:
+    struct Entry {
+        double time = 0;
+        bool real = true;
+        int slot = -1;          // real: interpolator slot
+        int image = -1;         // generated: outputs_ index
+        bool ready = true;
+        uint64_t id = 0;
+    };
+    struct Job {
+        int earlier = -1, later = -1;
+        float t = 0.5f;
+        int image = -1;
+        uint64_t entry = 0;
+        size_t step = 0;
+        bool started = false;
+    };
+    bool ensure(uint32_t width, uint32_t height, std::string& error);
+    int takeImage();
+    void releaseImage(int index);
+    double stepCost(size_t step) const;
+    void dropEntry(uint64_t id);
+
+    gfx::VulkanContext* gpu_ = nullptr;
+    std::string shaderDir_;
+    uint32_t multiplier_ = 1;
+    std::filesystem::path model_;
+    fg::FrameInterpolator interpolator_;
+    std::vector<gfx::Image> outputs_;   // generated pictures (pool)
+    std::vector<bool> outputBusy_;
+    gfx::Image realPicture_;            // a source picture converted for display
+    gfx::Image* shown_ = nullptr;
+    int shownImage_ = -1;               // outputs_ index held by the shown picture
+
+    std::deque<Entry> entries_;
+    std::deque<Job> jobs_;
+    uint64_t nextId_ = 1;
+    int lastSlot_ = -1;
+    double lastPts_ = 0;
+
+    double budgetMs_ = 5.0, refreshMs_ = 1000.0 / 60.0;
+    std::vector<double> stepMs_;        // estimated, then measured GPU time per network step
+    bool profiling_ = false, measured_ = false;
+    FgPlaybackStats stats_;
+};
+
+} // namespace veyra::lnx::app

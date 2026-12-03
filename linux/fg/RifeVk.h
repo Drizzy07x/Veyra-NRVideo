@@ -51,6 +51,10 @@ public:
     // compute shaders first; the output is visible to compute shaders and transfers
     // when this returns (a barrier closes the recording).
     bool record(const gfx::CommandFrame& frame);
+    // Steps [begin, end) of the plan only (playback spreads one run over several frames);
+    // the same visibility rules as record() at both ends.
+    bool recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end);
+    size_t stepCount() const;
 
     // GPU timestamps around every step of the next record() calls (tests, --bench).
     void setProfiling(bool enabled);
@@ -58,6 +62,8 @@ public:
     bool readTimings(std::vector<StepTiming>& kinds, double& totalMs);
     // Same submission: milliseconds per plan step (plan().steps order).
     bool readStepTimings(std::vector<double>& stepMs);
+    // Non-blocking variant: false while the profiled submission has not completed.
+    bool pollStepTimings(std::vector<double>& stepMs);
 
 private:
     struct Impl;

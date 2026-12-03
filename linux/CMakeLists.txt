@@ -198,6 +198,7 @@ add_dependencies(veyra_linux_core veyra_linux_shaders)
 add_executable(veyra_linux
   app/main.cpp
   app/PlaybackEngine.cpp
+  app/FgPlayback.cpp
   app/Exporter.cpp
   app/LiveRecorder.cpp
   app/PresentReadback.cpp

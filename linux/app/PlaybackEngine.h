@@ -11,6 +11,7 @@
 // order; PTS is never fabricated beyond the decoder's documented +1/fps
 // fallback for frames without a timestamp.
 
+#include "app/FgPlayback.h"
 #include "app/LiveRecorder.h"
 #include "app/VirtualCameraOutput.h"
 #include "engine/EffectChain.h"
@@ -48,6 +49,7 @@ struct PlayerOptions {
     std::string recordEncoder;
     bool virtualCamera = false;  // start the v4l2loopback camera once the GPU is up
     std::string virtualCameraDevice;
+    uint32_t fgMultiplier = 1;   // frame generation (RIFE) for file playback: 2 or 3, 1 = off
 };
 
 class PlaybackEngine {
@@ -85,6 +87,12 @@ public:
     void reloadLut() { lutReload_ = true; effectsDirty_ = true; requestRender(); }
     const engine::EffectSettings& effects() const { return pendingEffects_; }
 
+    // Frame generation (RIFE) for file playback: 1 = off, 2 or 3. Live sources keep 1.
+    bool setFrameGeneration(uint32_t multiplier, std::string& error);
+    uint32_t frameGeneration() const { return fg_.multiplier(); }
+    // Display refresh rate: sizes the per-frame GPU budget of frame generation.
+    void setRefreshRate(double hz);
+
     // Live recording of the presented picture and the played sound (GPU must be up).
     bool startRecording(const RecordingOptions& options, std::string& error);
     void stopRecording();
@@ -119,6 +127,10 @@ public:
     double frameAspect() const { return frameAspect_; }
 
 private:
+    bool fgActive() const { return fg_.enabled() && gpu_ && !decoder_.info().live; }
+    void recordFrameGeneration(const gfx::CommandFrame& frame, gfx::Image& display);
+    bool ingestPending(const gfx::CommandFrame& frame, Clock::time_point now, double& pts, bool& discontinuity);
+    void blitToDisplay(const gfx::CommandFrame& frame, gfx::Image& source, gfx::Image& display);
     void decodeLoop();
     void audioLoop();
     void requestSeek(double seconds);
@@ -182,6 +194,11 @@ private:
     uint64_t appliedSeekGeneration_ = 0;
     Clock::time_point started_ = Clock::now();
     bool ended_ = false;
+
+    // Frame generation (file playback).
+    FgPlayback fg_;
+    bool fgNeedsRecord_ = false;
+    uint64_t fgGeneratedSeen_ = 0, fgLateSeen_ = 0;
 
     // Stats (once per second).
     uint64_t shown_ = 0, dropped_ = 0, presents_ = 0;
