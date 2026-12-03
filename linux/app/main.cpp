@@ -71,6 +71,7 @@ void usage()
         "  --fg <2|3>            frame generation (RIFE): 2 or 3 pictures per source frame (export and\n"
         "                        file playback; G cycles off/2X/3X while playing)\n"
         "  --fg-model <file>     RIFE model (default rife_v4.26.onnx for 2X, rife_v4.22_lite.onnx for 3X)\n"
+        "  --fg-scale <1|0.5|0.25> RIFE flow scale (export default 1; playback: 0.5 above 720 lines)\n"
         "  --record <dir>        record the presented picture and sound into <dir> (R toggles)\n"
         "  --record-encoder <n>  av1_vaapi, libsvtav1, libopenh264, libvpx-vp9 (default: first that works)\n"
         "  --virtual-camera [dev] feed the presented picture to a v4l2loopback camera (V toggles)\n"
@@ -135,6 +136,7 @@ int main(int argc, char** argv)
     bool noEffects = false, persist = true, noUi = false, openPanel = false, vsync = true;
     std::string grabPath, exportPath, exportEncoder, fgModel;
     uint32_t fgMultiplier = 1;
+    float fgScale = 0.0f;   // 0: export 1, playback automatic
     int exportQuality = -1;
     unsigned exportW = 0, exportH = 0;
     double grabAt = 0;
@@ -181,6 +183,10 @@ int main(int argc, char** argv)
             if (fgMultiplier < 1 || fgMultiplier > 3) { std::fprintf(stderr, "--fg wants 2 or 3\n"); return 64; }
         }
         else if (a == "--fg-model") fgModel = value();
+        else if (a == "--fg-scale") {
+            fgScale = float(std::atof(value().c_str()));
+            if (fgScale != 1.0f && fgScale != 0.5f && fgScale != 0.25f) { std::fprintf(stderr, "--fg-scale wants 1, 0.5 or 0.25\n"); return 64; }
+        }
         else if (a == "--quality") exportQuality = std::atoi(value().c_str());
         else if (a == "--size") {
             const std::string v = value();
@@ -260,6 +266,7 @@ int main(int argc, char** argv)
     if (!logPath.empty()) log::openFile(logPath);
     options.shaderDir = shaderDir();
     options.fgMultiplier = fgMultiplier;
+    options.fgScale = fgScale;
     log::info("app", std::string("Veyra ") + VEYRA_DISPLAY_VERSION + " linux shaders=" + options.shaderDir);
 
     if (selftest) return app::runSelfTest(options.shaderDir, options.validation);
@@ -278,6 +285,7 @@ int main(int argc, char** argv)
         e.audio = options.audio;
         e.fgMultiplier = fgMultiplier;
         e.fgModel = fgModel;
+        e.fgScale = fgScale > 0 ? fgScale : 1.0f;
         e.effects = noEffects ? engine::EffectSettings{} : app::loadEffectSettings();
         for (auto& o : overrides) o(e.effects);
         std::string error;

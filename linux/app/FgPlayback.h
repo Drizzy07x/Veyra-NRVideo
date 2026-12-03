@@ -53,6 +53,8 @@ public:
     bool enabled() const { return multiplier_ > 1; }
     // Display refresh: each frame gets the refresh interval minus `reserveMs` of network work.
     void setRefresh(double hz, double reserveMs);
+    // RIFE flow scale: 1, 0.5, 0.25, or 0 = automatic (0.5 above 720 picture lines).
+    void setScale(float scale) { scale_ = scale; }
 
     // Seek / new stream / loop wrap / size change: drop the schedule and start new pairs.
     void reset();
@@ -117,6 +119,7 @@ private:
     int lastSlot_ = -1;
     double lastPts_ = 0;
 
+    float scale_ = 0.0f;
     double budgetMs_ = 5.0, refreshMs_ = 1000.0 / 60.0;
     std::vector<double> stepMs_;        // estimated, then measured GPU time per network step
     bool profiling_ = false, measured_ = false;

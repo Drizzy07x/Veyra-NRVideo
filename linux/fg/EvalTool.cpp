@@ -5,6 +5,7 @@
 // receives the [1, 3, height, width] result. Used to check OnnxEval against
 // ONNX Runtime (tools/rife_models/check_cpu_eval.py).
 #include "fg/OnnxEval.h"
+#include "fg/RifeScale.h"
 
 #include <chrono>
 #include <cstdio>
@@ -14,8 +15,8 @@
 int main(int argc, char** argv)
 {
     using namespace veyra;
-    if (argc != 6) {
-        std::fprintf(stderr, "usage: %s model.onnx input.f32 output.f32 height width\n", argv[0]);
+    if (argc != 6 && argc != 7) {
+        std::fprintf(stderr, "usage: %s model.onnx input.f32 output.f32 height width [scale]\n", argv[0]);
         return 64;
     }
     const int64_t h = std::atoll(argv[4]), w = std::atoll(argv[5]);
@@ -27,6 +28,10 @@ int main(int argc, char** argv)
         return 1;
     }
     if (model.inputs.empty() || model.outputs.empty()) { std::fprintf(stderr, "model has no input/output\n"); return 1; }
+    if (argc == 7 && !lnx::fg::applyRifeScale(model, float(std::atof(argv[6])), error)) {
+        std::fprintf(stderr, "scale: %s\n", error.c_str());
+        return 1;
+    }
     lnx::fg::CpuTensor input = lnx::fg::CpuTensor::floats({1, 7, h, w});
     std::ifstream in(argv[2], std::ios::binary);
     if (!in.read(reinterpret_cast<char*>(input.f.data()), std::streamsize(input.f.size() * 4))) {

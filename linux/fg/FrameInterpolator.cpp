@@ -37,9 +37,10 @@ bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::strin
     context_ = &context;
     config_ = config;
     if (config.width < 16 || config.height < 16) { error = "picture too small for frame generation"; return false; }
-    paddedW_ = (config.width + 63) / 64 * 64;
-    paddedH_ = (config.height + 63) / 64 * 64;
-    if (!net_.initialize(context, shaderDir, config.model, paddedH_, paddedW_, error)) return false;
+    const uint32_t multiple = uint32_t(64.0f / config.scale);
+    paddedW_ = (config.width + multiple - 1) / multiple * multiple;
+    paddedH_ = (config.height + multiple - 1) / multiple * multiple;
+    if (!net_.initialize(context, shaderDir, config.model, paddedH_, paddedW_, error, config.scale)) return false;
     const std::filesystem::path dir(shaderDir);
     if (!pack_.create(context, (dir / "RifeFramePack.spv").string(), error) ||
         !unpack_.create(context, (dir / "RifeFrameUnpack.spv").string(), error) ||

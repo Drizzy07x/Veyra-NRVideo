@@ -2,6 +2,7 @@
 #include "fg/RifeVk.h"
 
 #include "beauty/ModelPaths.h"
+#include "fg/RifeScale.h"
 #include "common/Log.h"
 
 #include <algorithm>
@@ -123,9 +124,13 @@ struct RifeNet::Impl {
     bool profiling = false, profiled = false;
     double timestampPeriodNs = 1.0;
 
-    bool create(const std::string& shaderDir, const std::filesystem::path& path, uint32_t height, uint32_t width, std::string& error)
+    bool create(const std::string& shaderDir, const std::filesystem::path& path, uint32_t height, uint32_t width, float scale, std::string& error)
     {
-        if (!height || !width || height % 64 || width % 64) { error = std::format("RIFE input {}x{} is not a multiple of 64", width, height); return false; }
+        const uint32_t multiple = uint32_t(64.0f / scale);
+        if (!height || !width || height % multiple || width % multiple) {
+            error = std::format("RIFE input {}x{} is not a multiple of {}", width, height, multiple);
+            return false;
+        }
         if (!context->float16Storage()) { error = "the GPU lacks fp16 storage buffers (shaderFloat16 + storageBuffer16BitAccess)"; return false; }
         std::vector<uint8_t> bytes;
         ::veyra::beauty::OnnxModel model;
@@ -134,6 +139,8 @@ struct RifeNet::Impl {
             return false;
         }
         modelName = path.stem().string();
+        if (!applyRifeScale(model, scale, error)) { error = std::format("{}: {}", modelName, error); return false; }
+        if (scale != 1.0f) modelName += std::format(" scale {}", scale);
         if (!buildPlan(model, height, width, plan, error)) { error = std::format("{}: {}", modelName, error); return false; }
 
         const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -445,11 +452,11 @@ RifeNet::RifeNet() : impl_(std::make_unique<Impl>()) {}
 RifeNet::~RifeNet() { shutdown(); }
 
 bool RifeNet::initialize(gfx::VulkanContext& context, const std::string& shaderDir, const std::filesystem::path& model,
-    uint32_t height, uint32_t width, std::string& error)
+    uint32_t height, uint32_t width, std::string& error, float scale)
 {
     shutdown();
     impl_->context = &context;
-    if (!impl_->create(shaderDir, model, height, width, error)) {
+    if (!impl_->create(shaderDir, model, height, width, scale, error)) {
         log::error(kComponent, error);
         impl_->release();
         return false;

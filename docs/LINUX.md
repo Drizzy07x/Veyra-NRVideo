@@ -123,6 +123,12 @@ another layout (input grid outside the graph) and are not supported.
 **Export**: `veyra in.mkv --export out.mkv --fg 2|3` writes 1 or 2 generated
 pictures between source frames at 2x / 3x the frame rate.
 
+**Flow scale** (`--fg-scale 1|0.5|0.25`, Practical-RIFE's `scale`,
+fg/RifeScale): the flow blocks run at a fraction of their usual resolution;
+the graph's resize and flow factors are rewritten and the last block gets the
+resizes the export left out. Export defaults to 1; playback uses 0.5 above 720
+picture lines. The network input becomes a multiple of 64 / scale.
+
 **Playback** (`--fg 2|3`, G cycles off/2X/3X): source pictures go through the
 effects up to three frames ahead of their time; each RIFE run is spread over
 several display refreshes (budget: refresh interval minus 2.5 ms, against
@@ -133,10 +139,12 @@ skipped (the stats line counts them); source frames never wait. Live sources
 (capture) are not interpolated: the pictures between A and B need B, and a
 live source has no frame ahead of the shown one.
 
-Cost on an RX 7700 (RADV), rife_v4.26: 25.7 ms per picture at 1920x1088
-(convolutions 14.7, resize 3.2, deconvolution 2.9, element-wise 2.5,
-grid sample 2.5), 17 ms at 1280x704. So 720p 30 fps plays at 60 pictures/s
-with 2X; 1080p 30 fps generates about 13 of 30 pictures/s at 60 Hz.
+Cost on an RX 7700 (RADV), rife_v4.26 per picture: 19.2 ms at 1920x1088
+with scale 1 (convolutions 10.7, deconvolution 2.9, grid sample 2.0,
+element-wise 1.7, resize 1.1), 14.4 ms at 1920x1152 with scale 0.5. In a
+headless KWin at 60 Hz a 1080p 30 fps file plays at 60 pictures/s with 30
+generated/s (2X, scale 0.5). Quality on the known-answer clip below: 42.2 dB
+at scale 1, 41.4 dB at 0.5, 39.8 dB at 0.25 (blending 31.6 dB).
 An experimental cooperative-matrix convolution (`VEYRA_FG_COOP=1`,
 shaders/RifeNetConvCoop.hlsl) is correct but slower on this GPU.
 
@@ -154,7 +162,7 @@ pair.
 | --- | --- |
 | NVIDIA NGX (DLSS SR/RR, RTX Video, DLSS-G) | Windows D3D12 runtime; NVIDIA ships no RTX Video for Linux. Not testable here (AMD GPU). |
 | AMD AI denoise (ZLUDA + NGX worker), AMF video SR, XeSS SR/FG, FSR FG, VFG | Windows-only DLLs/APIs. Frame generation on Linux is RIFE on Vulkan (above). |
-| Frame generation for live capture | Needs the network well under one frame time (1080p60: < 8 ms; now 25.7 ms) and one frame of added latency. |
+| Frame generation for live capture | Needs the network well under one frame time (1080p60: < 8 ms; now 14.4 ms at scale 0.5) and one frame of added latency. |
 | HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames from game/console capture; Linux generates frames for files only. |
 | HDR output | Qt Quick can request an HDR swapchain (`QSG_RHI_HDR`), but the monitor here reports "HDR: incapable", so it cannot be verified; HDR sources are tone-mapped to SDR. |
 | Live translation | Needs sherpa-onnx for Linux and its models (downloads) plus an audio tap; the UI side is Qt. |

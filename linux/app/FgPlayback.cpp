@@ -63,7 +63,8 @@ bool FgPlayback::setMultiplier(uint32_t multiplier, std::string& error)
 
 bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
 {
-    if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height &&
+    const float scale = scale_ > 0 ? scale_ : height > 720 ? 0.5f : 1.0f;
+    if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height && interpolator_.scale() == scale &&
         outputs_.size() >= kAhead * (multiplier_ - 1) + 2)
         return true;
     reset();
@@ -77,6 +78,7 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
     config.model = model_;
     config.width = width;
     config.height = height;
+    config.scale = scale;
     if (!interpolator_.initialize(*gpu_, shaderDir_, config, error)) return false;
     // In-between pictures of kAhead pairs, plus the shown one, plus one being written.
     outputs_.assign(kAhead * (multiplier_ - 1) + 2, gfx::Image{});

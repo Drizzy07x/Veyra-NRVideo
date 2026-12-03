@@ -50,6 +50,7 @@ struct PlayerOptions {
     bool virtualCamera = false;  // start the v4l2loopback camera once the GPU is up
     std::string virtualCameraDevice;
     uint32_t fgMultiplier = 1;   // frame generation (RIFE) for file playback: 2 or 3, 1 = off
+    float fgScale = 0.0f;        // RIFE flow scale; 0 = automatic (FgPlayback)
 };
 
 class PlaybackEngine {

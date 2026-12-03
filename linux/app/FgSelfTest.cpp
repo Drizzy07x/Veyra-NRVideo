@@ -7,6 +7,7 @@
 
 #include "common/Log.h"
 #include "fg/OnnxEval.h"
+#include "fg/RifeScale.h"
 #include "fg/RifeVk.h"
 
 #include <algorithm>
@@ -100,9 +101,9 @@ std::vector<float> runGpu(gfx::VulkanContext& ctx, fg::RifeNet& net, const std::
     return result;
 }
 
-bool checkModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std::filesystem::path& path)
+bool checkModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std::filesystem::path& path, float scale)
 {
-    const std::string name = path.stem().string();
+    const std::string name = path.stem().string() + (scale != 1.0f ? std::format("-scale{}", scale) : std::string());
     constexpr uint32_t h = 256, w = 512; // large enough for the sub-pixel deconvolution path
     std::string error;
     std::vector<uint8_t> bytes;
@@ -116,14 +117,14 @@ bool checkModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std
     fg::CpuTensor x = fg::CpuTensor::floats({1, 7, h, w});
     x.f = input;
     feeds[model.inputs[0].name] = std::move(x);
-    if (!fg::evalGraph(model, feeds, values, error)) {
+    if (!fg::applyRifeScale(model, scale, error) || !fg::evalGraph(model, feeds, values, error)) {
         log::error(kComponent, std::format("FAIL fg-{} cpu reference: {}", name, error));
         return false;
     }
     const auto& ref = values.at(model.outputs[0].name).f;
 
     fg::RifeNet net;
-    if (!net.initialize(ctx, shaderDir, path, h, w, error)) {
+    if (!net.initialize(ctx, shaderDir, path, h, w, error, scale)) {
         log::error(kComponent, std::format("FAIL fg-{} plan: {}", name, error));
         return false;
     }
@@ -146,13 +147,13 @@ bool checkModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std
     return pass;
 }
 
-void benchModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std::filesystem::path& path)
+void benchModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std::filesystem::path& path, float scale)
 {
-    constexpr uint32_t h = 1088, w = 1920;
+    const uint32_t h = scale < 1.0f ? 1152 : 1088, w = 1920;
     fg::RifeNet net;
     std::string error;
     const auto planStart = std::chrono::steady_clock::now();
-    if (!net.initialize(ctx, shaderDir, path, h, w, error)) {
+    if (!net.initialize(ctx, shaderDir, path, h, w, error, scale)) {
         log::warn(kComponent, std::format("fg bench {}: {}", path.stem().string(), error));
         return;
     }
@@ -197,8 +198,10 @@ int runFgSelfTests(gfx::VulkanContext& ctx, const std::string& shaderDir, bool b
         const auto path = fg::locateRifeModel(file);
         if (path.empty()) continue;
         ++found;
-        if (!checkModel(ctx, shaderDir, path)) ++failures;
-        else if (bench && !ctx.adapter().isSoftware()) benchModel(ctx, shaderDir, path);
+        for (const float scale : {1.0f, 0.5f}) {
+            if (!checkModel(ctx, shaderDir, path, scale)) ++failures;
+            else if (bench && !ctx.adapter().isSoftware()) benchModel(ctx, shaderDir, path, scale);
+        }
     }
     if (!found) log::info(kComponent, "SKIP fg: no RIFE model installed (rife_v4.26.onnx / rife_v4.22_lite.onnx, see docs/LINUX.md)");
     return failures;

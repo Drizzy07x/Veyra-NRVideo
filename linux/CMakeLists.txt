@@ -187,6 +187,7 @@ add_library(veyra_linux_core STATIC
   beauty/FaceTrackerVk.cpp
   fg/OnnxEval.cpp
   fg/RifePlan.cpp
+  fg/RifeScale.cpp
   fg/RifeVk.cpp
   fg/FrameInterpolator.cpp
   "${PROJECT_SOURCE_DIR}/src/beauty/OnnxLite.cpp"

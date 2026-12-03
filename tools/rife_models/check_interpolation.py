@@ -8,7 +8,7 @@ to 60 fps and compares each generated picture with the dropped original (luma
 PSNR). Two baselines show what interpolation must beat: blending the two
 neighbours and repeating the previous frame.
 
-  python check_interpolation.py <veyra> <background picture or video> <sprite picture> [workdir]
+  python check_interpolation.py <veyra> <background picture or video> <sprite picture> [workdir] [--scale S]
 
 Requires: numpy, av (PyAV), pillow. Real video is a poor answer key: many
 60 fps files repeat 30 fps frames, so the "dropped" frame equals its neighbour.
@@ -70,17 +70,23 @@ def psnr(a, b):
 
 
 def main():
-    if len(sys.argv) not in (4, 5):
+    args = sys.argv[1:]
+    scale = "1"
+    if "--scale" in args:
+        i = args.index("--scale")
+        scale = args[i + 1]
+        del args[i:i + 2]
+    if len(args) not in (3, 4):
         sys.exit(__doc__)
-    veyra, bgPath, spritePath = sys.argv[1:4]
-    work = sys.argv[4] if len(sys.argv) == 5 else tempfile.mkdtemp(prefix="veyra-fg-")
+    veyra, bgPath, spritePath = args[:3]
+    work = args[3] if len(args) == 4 else tempfile.mkdtemp(prefix="veyra-fg-")
     bg = background(bgPath)
     sprite = Image.open(spritePath).convert("RGBA").resize((260, 260), Image.LANCZOS)
     frames = [frame(bg, sprite, i) for i in range(N)]
     truth, half, back = (os.path.join(work, n) for n in ("truth60.mkv", "half30.mkv", "back60.mkv"))
     write(truth, frames, 60)
     write(half, frames[::2], 30)
-    subprocess.run([veyra, half, "--export", back, "--encoder", "ffv1", "--no-effects", "--no-audio", "--fg", "2"],
+    subprocess.run([veyra, half, "--export", back, "--encoder", "ffv1", "--no-effects", "--no-audio", "--fg", "2", "--fg-scale", scale],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     orig, out = luma(truth), luma(back)
     gen, blend, rep = [], [], []
@@ -89,7 +95,7 @@ def main():
         blend.append(psnr((orig[k].astype(np.float64) + orig[k + 2]) / 2, orig[k + 1]))
         rep.append(psnr(orig[k], orig[k + 1]))
     g, b, r = (np.array(v) for v in (gen, blend, rep))
-    print(f"{len(g)} generated pictures, luma PSNR against the dropped frames:")
+    print(f"{len(g)} generated pictures (scale {scale}), luma PSNR against the dropped frames:")
     print(f"  RIFE    mean {g.mean():5.2f} dB  min {g.min():5.2f}")
     print(f"  blend   mean {b.mean():5.2f} dB  min {b.min():5.2f}")
     print(f"  repeat  mean {r.mean():5.2f} dB  min {r.min():5.2f}")
