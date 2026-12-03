@@ -65,16 +65,19 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     // or does not occur (border padding clamps the position first).
     const uint xa = uint(clamp(x0, 0, int(inDims.w) - 1)), xb = uint(clamp(x0 + 1, 0, int(inDims.w) - 1));
     const uint ya = uint(clamp(y0, 0, int(inDims.z) - 1)), yb = uint(clamp(y0 + 1, 0, int(inDims.z) - 1));
-    uint seg = 0;
-    for (uint c = 0; c < inDims.y; ++c) {
-        while (c >= segInfo[seg].z) ++seg;
+    const float k00 = r0 && c0 ? w00 : 0.0, k01 = r0 && c1 ? w01 : 0.0, k10 = r1 && c0 ? w10 : 0.0, k11 = r1 && c1 ? w11 : 0.0;
+    uint o = outOffset + n * inDims.y * plane + pixel;
+    for (uint seg = 0; seg < RIFE_MAX_SEGMENTS && segInfo[seg].y < segInfo[seg].z; ++seg) {
         const uint space = segInfo[seg].w, ssy = segStrides[seg].z, ssx = segStrides[seg].w;
-        const uint base = segInfo[seg].x + n * segStrides[seg].x + (c - segInfo[seg].y) * segStrides[seg].y;
-        float v = 0.0;
-        if (r0 && c0) v += w00 * loadAt(space, base + ya * ssy + xa * ssx);
-        if (r0 && c1) v += w01 * loadAt(space, base + ya * ssy + xb * ssx);
-        if (r1 && c0) v += w10 * loadAt(space, base + yb * ssy + xa * ssx);
-        if (r1 && c1) v += w11 * loadAt(space, base + yb * ssy + xb * ssx);
-        storeAt(outSpace, outOffset + (n * inDims.y + c) * plane + pixel, v);
+        const uint t00 = ya * ssy + xa * ssx, t01 = ya * ssy + xb * ssx, t10 = yb * ssy + xa * ssx, t11 = yb * ssy + xb * ssx;
+        uint base = segInfo[seg].x + n * segStrides[seg].x;
+        for (uint ch = segInfo[seg].y; ch < segInfo[seg].z; ++ch, base += segStrides[seg].y, o += plane) {
+            float v;
+            [branch] if (space == RIFE_ARENA)
+                v = k00 * float(arenaIn[base + t00]) + k01 * float(arenaIn[base + t01]) + k10 * float(arenaIn[base + t10]) + k11 * float(arenaIn[base + t11]);
+            else
+                v = k00 * loadAt(space, base + t00) + k01 * loadAt(space, base + t01) + k10 * loadAt(space, base + t10) + k11 * loadAt(space, base + t11);
+            storeAt(outSpace, o, v);
+        }
     }
 }
