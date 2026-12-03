@@ -31,6 +31,7 @@ struct ExportOptions {
     // of the multiplier (rife_v4.26 for 2X, rife_v4.22_lite for 3X, like Windows).
     uint32_t fgMultiplier = 1;
     std::string fgModel;
+    float fgScale = 1.0f;       // RIFE flow scale: 1 (best), 0.5 (about 2x faster), 0.25
     std::function<void(double fraction, double fps)> progress; // called about once per second
     const std::atomic<bool>* cancel = nullptr;
 };

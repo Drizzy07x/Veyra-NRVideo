@@ -53,6 +53,8 @@ template <typename F> void forEachRead(const PlanStep& s, F&& fn)
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
+        if (s.inputCount > 2) fn(s.in[2]);
+        if (s.second) fn(s.scale2);
     }
     if ((s.op == StepOp::Conv && s.residual) || s.op == StepOp::GridSample) fn(s.in[1]);
 }
@@ -62,6 +64,8 @@ template <typename F> void forEachView(PlanStep& s, F&& fn)
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
+        if (s.inputCount > 2) fn(s.in[2]);
+        if (s.second) { fn(s.scale2); fn(s.out2); }
     }
     if ((s.op == StepOp::Conv && s.residual) || s.op == StepOp::GridSample) fn(s.in[1]);
     fn(s.out);
@@ -283,7 +287,9 @@ private:
     std::unordered_map<std::string, size_t> producers_;
     std::unordered_map<std::string, uint64_t> constOffsets_;
     std::set<size_t> absorbed_;
+    std::set<std::string> perImage_;   // batch-2 values whose batch n depends only on picture n
     std::vector<uint64_t> storages_;   // arena regions (elements), before reuse
+    std::vector<uint32_t> storageOf_;  // per step: its output's region before placement
 };
 
 bool Planner::planConv(size_t index, std::string& error)
@@ -320,6 +326,7 @@ bool Planner::planConv(size_t index, std::string& error)
     if (od[2] <= 0 || od[3] <= 0) { error = std::format("{} '{}': empty output", n.op, n.name); return false; }
     s.macs = transposed ? uint64_t(x.dims[0] * x.dims[1] * h * wd) * outC * k * k : uint64_t(od[0] * od[1] * od[2] * od[3]) * inC * k * k;
     s.name = n.name;
+    s.encoder = perImage_.count(n.inputs[0]) && x.dims[0] == 2 && x.parts.size() == 1;
     std::string result = n.outputs[0];
 
     size_t ci = 0;
@@ -367,7 +374,9 @@ bool Planner::planConv(size_t index, std::string& error)
         result = relu->outputs[0];
         s.name = relu->name;
     }
+    if (s.encoder && s.residual) s.encoder = false;   // a residual from elsewhere: not per picture
     s.out = newDense(od);
+    if (s.encoder) perImage_.insert(result);
     setOperand(result, single(s.out));
     emit(std::move(s));
     return true;
@@ -485,6 +494,9 @@ bool Planner::planNode(size_t index, std::string& error)
         if (uint64_t(d[0] * d[1] * d[2] * d[3]) != total) { error = std::format("Reshape '{}': element count", n.name); return false; }
         if (x.parts.size() == 1 && x.parts[0].contiguous()) {
             TensorView v = TensorView::dense(x.parts[0].space, x.parts[0].storage, x.parts[0].offset, d);
+            // The two input pictures as a batch: [1, 6, H, W] of the input -> [2, 3, H, W].
+            if (x.parts[0].space == Space::Input && x.parts[0].offset == 0 && x.dims[0] == 1 && x.dims[1] == 6 && d[0] == 2 && d[1] == 3)
+                perImage_.insert(n.outputs[0]);
             setOperand(n.outputs[0], single(v));
             return true;
         }
@@ -609,6 +621,58 @@ bool Planner::planNode(size_t index, std::string& error)
         setOperand(n.outputs[0], single(v));
         return true;
     }
+    if (op == "Mul" && n.inputs.size() == 2) {
+        // Mul(x, constant) -> Add(., y): one step a * b + c; a later Mul(that sum, constant)
+        // becomes its second output.
+        const Value* m0 = find(n.inputs[0]);
+        const Value* m1 = find(n.inputs[1]);
+        size_t ai = 0;
+        const OnnxNode* add = soleConsumer(n.outputs[0], ai);
+        if (m0 && m1 && m0->isConst != m1->isConst && add && add->op == "Add" && add->inputs.size() == 2) {
+            const std::string& yName = add->inputs[0] == n.outputs[0] ? add->inputs[1] : add->inputs[0];
+            const Value* y = find(yName);
+            if (y && !y->isConst) {
+                PlanStep s;
+                s.op = StepOp::Eltwise;
+                s.code = EltwiseCode::MulAdd;
+                s.name = add->name;
+                s.inputCount = 3;
+                if (!viewOf(m0->isConst ? n.inputs[1] : n.inputs[0], s.in[0], error) ||
+                    !viewOf(m0->isConst ? n.inputs[0] : n.inputs[1], s.in[1], error) || !viewOf(yName, s.in[2], error))
+                    return false;
+                int64_t d[4];
+                for (int k = 0; k < 4; ++k) {
+                    d[k] = std::max({s.in[0].dims[k], s.in[1].dims[k], s.in[2].dims[k]});
+                    for (int j = 0; j < 3; ++j)
+                        if (s.in[j].dims[k] != 1 && s.in[j].dims[k] != d[k]) { error = std::format("MulAdd '{}': shapes do not broadcast", add->name); return false; }
+                }
+                for (auto& v : s.in) broadcastTo(v, d);
+                s.out = newDense(d);
+                absorbed_.insert(ai);
+                const auto users = consumers_.find(add->outputs[0]);
+                if (users != consumers_.end())
+                    for (const size_t j : users->second) {
+                        const OnnxNode& m2 = model_.nodes[j];
+                        if (m2.op != "Mul" || m2.inputs.size() != 2 || absorbed_.count(j)) continue;
+                        const std::string& kName = m2.inputs[0] == add->outputs[0] ? m2.inputs[1] : m2.inputs[0];
+                        const Value* k = find(kName);
+                        if (!k || !k->isConst || !constView(kName, k->constant, s.scale2, error)) continue;
+                        bool fits = true;
+                        for (int q = 0; q < 4; ++q) fits = fits && (s.scale2.dims[q] == 1 || s.scale2.dims[q] == d[q]);
+                        if (!fits) continue;
+                        broadcastTo(s.scale2, d);
+                        s.second = true;
+                        s.out2 = newDense(d);
+                        absorbed_.insert(j);
+                        setOperand(m2.outputs[0], single(s.out2));
+                        break;
+                    }
+                setOperand(add->outputs[0], single(s.out));
+                emit(s);
+                return true;
+            }
+        }
+    }
     if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
         PlanStep s;
         s.op = StepOp::Eltwise;
@@ -668,7 +732,8 @@ void Planner::eliminateDeadSteps()
     auto read = [&](const TensorView& v) { if (v.space == Space::Arena) live.insert(v.storage); };
     for (size_t i = plan_.steps.size(); i-- > 0;) {
         const PlanStep& s = plan_.steps[i];
-        if (s.out.space == Space::Output || (s.out.space == Space::Arena && live.count(s.out.storage))) {
+        if (s.out.space == Space::Output || (s.out.space == Space::Arena && live.count(s.out.storage)) ||
+            (s.second && live.count(s.out2.storage))) {
             keep[i] = true;
             forEachRead(s, read);
         }
@@ -690,9 +755,22 @@ bool Planner::allocate(std::string& error)
         first[v.storage] = std::min(first[v.storage], step);
         last[v.storage] = std::max(last[v.storage], step);
     };
+    storageOf_.assign(plan_.steps.size(), 0);
     for (size_t i = 0; i < plan_.steps.size(); ++i) {
         forEachView(plan_.steps[i], [&](const TensorView& v) { touch(v, i); });
+        storageOf_[i] = plan_.steps[i].out.storage;   // before placement renumbers it
     }
+    // Encoder outputs read by later steps live across runs (EncoderReuse): their own region,
+    // never shared with any other tensor.
+    std::set<uint32_t> carried;
+    for (const auto& s : plan_.steps)
+        if (!s.encoder)
+            forEachRead(s, [&](const TensorView& v) {
+                if (v.space != Space::Arena) return;
+                for (const auto& e : plan_.steps)
+                    if (e.encoder && e.out.space == Space::Arena && e.out.storage == v.storage) carried.insert(v.storage);
+            });
+    for (const uint32_t v : carried) last[v] = kNever;
     std::vector<uint32_t> physical(count, 0);
     std::vector<uint64_t> sizes;
     std::multimap<uint64_t, uint32_t> free;
@@ -700,11 +778,16 @@ bool Planner::allocate(std::string& error)
     for (uint32_t v = 0; v < count; ++v) {
         if (first[v] == kNever) continue;
         startAt[first[v]].push_back(v);
-        endAt[last[v]].push_back(v);
+        if (last[v] != kNever) endAt[last[v]].push_back(v);
     }
     for (size_t s = 0; s < plan_.steps.size(); ++s) {
         for (const uint32_t v : startAt[s]) {
             const uint64_t need = storages_[v];
+            if (carried.count(v)) {
+                physical[v] = uint32_t(sizes.size());
+                sizes.push_back(need);
+                continue;
+            }
             auto it = free.lower_bound(need);
             if (it == free.end() && !free.empty()) it = std::prev(free.end());
             if (it != free.end()) {
@@ -730,6 +813,18 @@ bool Planner::allocate(std::string& error)
     };
     for (auto& s : plan_.steps) forEachView(s, place);
     if (plan_.arenaElements > std::numeric_limits<uint32_t>::max()) { error = "activation arena exceeds 2^32 elements"; return false; }
+    // Encoder reuse: every encoder step is a convolution on batch 2, and each carried
+    // output is one dense [2, C, H, W] tensor.
+    plan_.encoderReusable = !carried.empty();
+    for (const auto& s : plan_.steps) {
+        if (!s.encoder) continue;
+        if ((s.op != StepOp::Conv && s.op != StepOp::Deconv) || s.out.dims[0] != 2 || !s.out.contiguous()) plan_.encoderReusable = false;
+        if (s.out.space == Space::Arena && carried.count(storageOf_[&s - plan_.steps.data()])) {
+            const uint64_t half = uint64_t(s.out.dims[1] * s.out.dims[2] * s.out.dims[3]);
+            plan_.encoderCarry.push_back({s.out.offset + half, s.out.offset, half});
+        }
+    }
+    if (!plan_.encoderReusable) plan_.encoderCarry.clear();
     return true;
 }
 

@@ -28,6 +28,7 @@ struct InterpolatorConfig {
     std::filesystem::path model;   // rife_v4.26.onnx / rife_v4.22_lite.onnx (vs-mlrt v2 layout)
     uint32_t width = 0, height = 0; // picture size; the network runs at the next multiple of 64
     float cutThreshold = 0.07f;    // RifeShotChange median block error that counts as a cut
+    float scale = 1.0f;            // flow scale (1, 0.5, 0.25): the network runs at multiples of 64 / scale
 };
 
 class FrameInterpolator {
@@ -43,6 +44,7 @@ public:
     void shutdown();
     bool ready() const { return net_.ready(); }
     uint32_t width() const { return config_.width; }
+    float scale() const { return config_.scale; }
     uint32_t height() const { return config_.height; }
     const std::string& modelName() const { return net_.modelName(); }
     RifeNet& network() { return net_; }
@@ -65,7 +67,12 @@ public:
     bool slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output);
 
     // Seek / new stream / size change: the next push starts a new pair (no cut test).
-    void reset() { frames_ = 0; }
+    void reset() { frames_ = 0; abandon(); }
+    // A generation begun but not finished (its network steps were not all recorded): the
+    // next one cannot reuse the encoder features.
+    void abandon() { featuresValid_ = false; }
+    // The encoder reuse beginGenerate() would choose for this pair now.
+    fg::EncoderReuse predictReuse(int earlier, int later) const;
 
 private:
     bool unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output);
@@ -81,6 +88,10 @@ private:
     int newest_ = -1;              // slot of the last push
     uint32_t frames_ = 0;          // pushes since reset (saturates at 2)
     uint32_t pushes_ = 0;          // alternates the shot-change luma picture
+    // Encoder reuse: the pictures (push serials) the network's features belong to.
+    uint64_t serial_[kSlots] = {};
+    uint64_t featureEarlier_ = 0, featureLater_ = 0, pendingEarlier_ = 0, pendingLater_ = 0;
+    bool featuresValid_ = false;
 };
 
 } // namespace veyra::lnx::fg

@@ -347,6 +347,7 @@ bool PlaybackEngine::initGpu(gfx::VulkanContext& gpu, std::string& error)
         !recorder_.create(gpu, options_.shaderDir, error) || !camera_.create(gpu, options_.shaderDir, error) ||
         !fg_.create(gpu, options_.shaderDir))
         return false;
+    fg_.setScale(options_.fgScale);
     if (options_.fgMultiplier > 1) {
         std::string fgError;
         if (!setFrameGeneration(options_.fgMultiplier, fgError)) log::error(kComponent, "frame generation: " + fgError);

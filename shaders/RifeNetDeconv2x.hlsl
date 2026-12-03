@@ -39,6 +39,7 @@ cbuffer Constants : register(b0)
     uint groupsX;
     uint ocGroups;
     float alpha;
+    uint nBase;          // first batch index of this dispatch (encoder reuse runs batch 1 only)
 };
 
 void store(uint n, uint m, uint y, uint x, float v)
@@ -60,7 +61,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     const uint inH = inDims.z, inW = inDims.w;
     if (cell >= inH * inW) return;
     const uint ocg = group.z % ocGroups;
-    const uint n = group.z / ocGroups;
+    const uint n = group.z / ocGroups + nBase;
     const int by = int(cell / inW), bx = int(cell % inW);
 
     float4 acc[4][RIFE_QUADS];

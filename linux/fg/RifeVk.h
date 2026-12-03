@@ -28,6 +28,12 @@ struct StepTiming {
     uint64_t macs = 0;
 };
 
+// What the next run may take from the previous one (the feature encoder runs per picture):
+//   None   both pictures are new;
+//   Shift  the earlier picture is the previous run's later one (consecutive pairs);
+//   Same   both pictures are the previous run's (another timestep of the same pair).
+enum class EncoderReuse { None, Shift, Same };
+
 class RifeNet {
 public:
     RifeNet();
@@ -35,8 +41,10 @@ public:
     RifeNet(const RifeNet&) = delete;
     RifeNet& operator=(const RifeNet&) = delete;
 
+    // scale: Practical-RIFE's flow scale (1, 0.5, 0.25; fg/RifeScale.h). height and width are
+    // multiples of 64 / scale.
     bool initialize(gfx::VulkanContext& context, const std::string& shaderDir, const std::filesystem::path& model,
-        uint32_t height, uint32_t width, std::string& error);
+        uint32_t height, uint32_t width, std::string& error, float scale = 1.0f);
     void shutdown();
     bool ready() const;
 
@@ -55,6 +63,10 @@ public:
     // the same visibility rules as record() at both ends.
     bool recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end);
     size_t stepCount() const;
+    // Applies to the runs recorded after it, until changed. Only valid when the previous run
+    // completed all its encoder steps on the pictures the caller says.
+    void setEncoderReuse(EncoderReuse reuse);
+    bool encoderReusable() const;
 
     // GPU timestamps around every step of the next record() calls (tests, --bench).
     void setProfiling(bool enabled);

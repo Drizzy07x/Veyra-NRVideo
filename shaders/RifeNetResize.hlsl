@@ -31,26 +31,31 @@ float source(uint o, float scale, uint inLen, uint outLen)
     return clamp(s, 0.0, float(inLen - 1));
 }
 
-[numthreads(256, 1, 1)]
-void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
+// One thread per output pixel, looping over the channels (the sample position is
+// computed once). Dispatch: x = ceil(outW / 64), y = ceil(outH / 4), z = N.
+[numthreads(64, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID)
 {
-    const uint i = (group.y * groupsX + group.x) * 256 + tid;
-    if (i >= total) return;
-    const uint x = i % outW;
-    uint t = i / outW;
-    const uint y = t % outH;
-    t /= outH;
-    const uint c = t % inDims.y;
-    const uint n = t / inDims.y;
-    uint seg = 0;
-    while (seg + 1 < segments && c >= segInfo[seg].z) ++seg;
-    const uint space = segInfo[seg].w, sy = segStrides[seg].z, sx = segStrides[seg].w;
-    const uint base = segInfo[seg].x + n * segStrides[seg].x + (c - segInfo[seg].y) * segStrides[seg].y;
+    const uint x = id.x, y = id.y, n = id.z;
+    if (x >= outW || y >= outH) return;
     const float fy0 = source(y, scaleY, inDims.z, outH), fx0 = source(x, scaleX, inDims.w, outW);
     const uint y0 = uint(fy0), x0 = uint(fx0);
     const uint y1 = min(y0 + 1, inDims.z - 1), x1 = min(x0 + 1, inDims.w - 1);
     const float fy = fy0 - float(y0), fx = fx0 - float(x0);
-    const float top = lerp(loadAt(space, base + y0 * sy + x0 * sx), loadAt(space, base + y0 * sy + x1 * sx), fx);
-    const float bot = lerp(loadAt(space, base + y1 * sy + x0 * sx), loadAt(space, base + y1 * sy + x1 * sx), fx);
-    storeAt(outSpace, outOffset + i, lerp(top, bot, fy));
+    const float w00 = (1 - fx) * (1 - fy), w01 = fx * (1 - fy), w10 = (1 - fx) * fy, w11 = fx * fy;
+    const uint plane = outH * outW;
+    uint o = outOffset + n * inDims.y * plane + y * outW + x;
+    for (uint seg = 0; seg < segments; ++seg) {
+        const uint space = segInfo[seg].w, sy = segStrides[seg].z, sx = segStrides[seg].w;
+        const uint a = y0 * sy + x0 * sx, b = y0 * sy + x1 * sx, c = y1 * sy + x0 * sx, d = y1 * sy + x1 * sx;
+        uint base = segInfo[seg].x + n * segStrides[seg].x;
+        for (uint ch = segInfo[seg].y; ch < segInfo[seg].z; ++ch, base += segStrides[seg].y, o += plane) {
+            float v;
+            [branch] if (space == RIFE_ARENA)
+                v = w00 * float(arenaIn[base + a]) + w01 * float(arenaIn[base + b]) + w10 * float(arenaIn[base + c]) + w11 * float(arenaIn[base + d]);
+            else
+                v = w00 * loadAt(space, base + a) + w01 * loadAt(space, base + b) + w10 * loadAt(space, base + c) + w11 * loadAt(space, base + d);
+            storeAt(outSpace, o, v);
+        }
+    }
 }

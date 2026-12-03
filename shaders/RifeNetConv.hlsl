@@ -51,6 +51,7 @@ cbuffer Constants : register(b0)
     uint groupsX;
     uint ocGroups;
     float alpha;
+    uint nBase;          // first batch index of this dispatch (encoder reuse runs batch 1 only)
 };
 
 #if RIFE_SPLIT > 1
@@ -79,7 +80,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     const uint pixel = (group.y * groupsX + group.x) * RIFE_PIXELS + local;
     const bool active = pixel < outH * outW;
     const uint ocg = group.z % ocGroups;
-    const uint n = group.z / ocGroups;
+    const uint n = group.z / ocGroups + nBase;
     const uint y = active ? pixel / outW : 0, x = active ? pixel % outW : 0;
     const uint channels = inDims.y, k = kernelSize, kk = k * k;
     const bool transposed = (flags & 4) != 0;

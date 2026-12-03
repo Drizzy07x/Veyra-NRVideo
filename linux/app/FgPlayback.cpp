@@ -16,12 +16,48 @@ bool FgPlayback::create(gfx::VulkanContext& gpu, const std::string& shaderDir)
 {
     gpu_ = &gpu;
     shaderDir_ = shaderDir;
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = kChunkSlots * 2;
+    if (vkCreateQueryPool(gpu.device(), &info, nullptr, &chunkQueries_) != VK_SUCCESS) chunkQueries_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu.physicalDevice(), &props);
+    timestampNs_ = props.limits.timestampPeriod;
     return true;
+}
+
+void FgPlayback::readChunkTimes()
+{
+    if (!chunkQueries_) return;
+    for (uint32_t k = 0; k < kChunkSlots; ++k) {
+        if (!chunkPending_[k]) continue;
+        uint64_t stamps[2] = {};
+        if (vkGetQueryPoolResults(gpu_->device(), chunkQueries_, k * 2, 2, sizeof(stamps), stamps, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            continue;   // not complete yet
+        chunkPending_[k] = false;
+        const double ms = double(stamps[1] - stamps[0]) * timestampNs_ * 1e-6;
+        if (chunkEstimate_[k] > 0.5) factor_ = std::clamp(0.85 * factor_ + 0.15 * (ms / chunkEstimate_[k]), 0.3, 3.0);
+    }
+}
+
+double FgPlayback::jobCost(const Job& job, size_t fromStep) const
+{
+    const auto& steps = const_cast<fg::FrameInterpolator&>(interpolator_).network().plan().steps;
+    const fg::EncoderReuse reuse = job.started ? fg::EncoderReuse::None : interpolator_.predictReuse(job.earlier, job.later);
+    double total = 0;
+    for (size_t i = fromStep; i < steps.size(); ++i) {
+        double c = stepCost(i);
+        if (steps[i].encoder) c *= reuse == fg::EncoderReuse::Same ? 0.0 : reuse == fg::EncoderReuse::Shift ? 0.5 : 1.0;
+        total += c;
+    }
+    return total;
 }
 
 void FgPlayback::destroy()
 {
     if (!gpu_) return;
+    if (chunkQueries_) vkDestroyQueryPool(gpu_->device(), chunkQueries_, nullptr);
+    chunkQueries_ = VK_NULL_HANDLE;
     reset();
     gpu_->waitIdle();
     interpolator_.shutdown();
@@ -63,7 +99,8 @@ bool FgPlayback::setMultiplier(uint32_t multiplier, std::string& error)
 
 bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
 {
-    if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height &&
+    const float scale = scale_ > 0 ? scale_ : height > 720 ? 0.5f : 1.0f;
+    if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height && interpolator_.scale() == scale &&
         outputs_.size() >= kAhead * (multiplier_ - 1) + 2)
         return true;
     reset();
@@ -77,6 +114,7 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
     config.model = model_;
     config.width = width;
     config.height = height;
+    config.scale = scale;
     if (!interpolator_.initialize(*gpu_, shaderDir_, config, error)) return false;
     // In-between pictures of kAhead pairs, plus the shown one, plus one being written.
     outputs_.assign(kAhead * (multiplier_ - 1) + 2, gfx::Image{});
@@ -125,7 +163,7 @@ void FgPlayback::releaseImage(int index)
     if (index >= 0 && index != shownImage_ && size_t(index) < outputBusy_.size()) outputBusy_[size_t(index)] = false;
 }
 
-double FgPlayback::stepCost(size_t step) const { return step < stepMs_.size() ? stepMs_[step] : 0.3; }
+double FgPlayback::stepCost(size_t step) const { return (step < stepMs_.size() ? stepMs_[step] : 0.3) * factor_; }
 
 void FgPlayback::setRefresh(double hz, double reserveMs)
 {
@@ -206,6 +244,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
                 interpolator_.modelName(), std::accumulate(ms.begin(), ms.end(), 0.0), budgetMs_));
         }
     }
+    readChunkTimes();
     double spent = 0;
     while (!jobs_.empty()) {
         Job& job = jobs_.front();
@@ -213,8 +252,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
         if (!job.started) {
             if (profiling_) {
                 // Wall time this job needs: its GPU time at budgetMs_ per refresh.
-                double total = 0;
-                for (size_t i = 0; i < count; ++i) total += stepCost(i);
+                const double total = jobCost(job, 0);
                 const double wallSeconds = (total + spent) * (refreshMs_ / budgetMs_) / 1000.0;
                 double due = 1e18;
                 for (const auto& e : entries_)
@@ -247,7 +285,21 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
                 ++end;
             }
             if (end == job.step) break;   // budget used up
+            const uint32_t q = nextChunk_;
+            const bool timed = chunkQueries_ && !chunkPending_[q] && measured_;
+            if (timed) {
+                vkCmdResetQueryPool(frame.cmd, chunkQueries_, q * 2, 2);
+                vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, chunkQueries_, q * 2);
+            }
             if (!net.recordSteps(frame, job.step, end)) return false;
+            if (timed) {
+                vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, chunkQueries_, q * 2 + 1);
+                double estimate = 0;
+                for (size_t i = job.step; i < end; ++i) estimate += stepCost(i) / factor_;
+                chunkEstimate_[q] = estimate;
+                chunkPending_[q] = true;
+                nextChunk_ = (q + 1) % kChunkSlots;
+            }
             job.step = end;
         }
         if (job.step < count) break;
@@ -272,7 +324,10 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
         if (!e.real) {
             if (!e.ready) {
                 ++stats_.late;
+                const size_t before = jobs_.size();
+                const bool running = !jobs_.empty() && jobs_.front().entry == e.id && jobs_.front().started;
                 std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id; });
+                if (running && jobs_.size() < before) interpolator_.abandon();
             }
             releaseImage(e.image);
         }

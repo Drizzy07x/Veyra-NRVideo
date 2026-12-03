@@ -37,9 +37,10 @@ bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::strin
     context_ = &context;
     config_ = config;
     if (config.width < 16 || config.height < 16) { error = "picture too small for frame generation"; return false; }
-    paddedW_ = (config.width + 63) / 64 * 64;
-    paddedH_ = (config.height + 63) / 64 * 64;
-    if (!net_.initialize(context, shaderDir, config.model, paddedH_, paddedW_, error)) return false;
+    const uint32_t multiple = uint32_t(64.0f / config.scale);
+    paddedW_ = (config.width + multiple - 1) / multiple * multiple;
+    paddedH_ = (config.height + multiple - 1) / multiple * multiple;
+    if (!net_.initialize(context, shaderDir, config.model, paddedH_, paddedW_, error, config.scale)) return false;
     const std::filesystem::path dir(shaderDir);
     if (!pack_.create(context, (dir / "RifeFramePack.spv").string(), error) ||
         !unpack_.create(context, (dir / "RifeFrameUnpack.spv").string(), error) ||
@@ -104,6 +105,7 @@ int FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& pi
     }
     newest_ = slot;
     ++pushes_;
+    serial_[slot] = pushes_;
     if (frames_ < 2) ++frames_;
     return slot;
 }
@@ -119,7 +121,23 @@ bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlie
     vkCmdCopyBuffer(cmd, planes_[later].buffer, net_.inputBuffer(), 1, &b);
     vkCmdFillBuffer(cmd, net_.inputBuffer(), planeBytes * 6, planeBytes, bits(t));
     bufferBarrier(cmd);
+    // The feature encoder only runs for pictures the previous run did not have.
+    const uint64_t first = serial_[earlier], second = serial_[later];
+    fg::EncoderReuse reuse = fg::EncoderReuse::None;
+    if (featuresValid_ && first == featureEarlier_ && second == featureLater_) reuse = fg::EncoderReuse::Same;
+    else if (featuresValid_ && first == featureLater_) reuse = fg::EncoderReuse::Shift;
+    net_.setEncoderReuse(reuse);
+    featuresValid_ = false;   // until finishGenerate: the run may be abandoned
+    pendingEarlier_ = first;
+    pendingLater_ = second;
     return true;
+}
+
+EncoderReuse FrameInterpolator::predictReuse(int earlier, int later) const
+{
+    if (earlier < 0 || later < 0 || earlier >= int(kSlots) || later >= int(kSlots) || !featuresValid_) return EncoderReuse::None;
+    if (serial_[earlier] == featureEarlier_ && serial_[later] == featureLater_) return EncoderReuse::Same;
+    return serial_[earlier] == featureLater_ ? EncoderReuse::Shift : EncoderReuse::None;
 }
 
 bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generated, int slot, VkDeviceSize flagsOffset, gfx::Image& output)
@@ -140,6 +158,9 @@ bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generate
 bool FrameInterpolator::finishGenerate(const gfx::CommandFrame& frame, int later, gfx::Image& output)
 {
     if (!ready() || later < 0 || later >= int(kSlots)) return false;
+    featureEarlier_ = pendingEarlier_;
+    featureLater_ = pendingLater_;
+    featuresValid_ = true;
     return unpack(frame, net_.outputBuffer(), later, kFlagsStride * VkDeviceSize(later), output);
 }
 

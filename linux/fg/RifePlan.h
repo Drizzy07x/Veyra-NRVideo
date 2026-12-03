@@ -68,15 +68,20 @@ enum class EltwiseCode : uint32_t {
     Copy = 0, Add = 1, Sub = 2, Mul = 3, Div = 4,
     Neg = 5, Reciprocal = 6, Sigmoid = 7, LeakyRelu = 8, Relu = 9,
     DepthToSpaceCrd = 10, DepthToSpaceDcr = 11,
+    MulAdd = 12,   // a * b + c
 };
 
 struct PlanStep {
     StepOp op = StepOp::Eltwise;
     std::string name;                 // ONNX node name (last fused node)
     Operand source;                   // Conv / Deconv / Resize / GridSample input
-    TensorView in[2];                 // Eltwise: a, b; Conv: in[1] = residual; GridSample: in[1] = grid or flow
+    TensorView in[3];                 // Eltwise: a, b, c; Conv: in[1] = residual; GridSample: in[1] = grid or flow
     uint32_t inputCount = 1;          // Eltwise operands
     TensorView out;                   // dense, or a slice of a dense tensor (Concat outside axis 1)
+    // Eltwise: a second dense output, out * scale2 (a constant view broadcast to out's dims),
+    // for a Mul by a constant that reads this step's result.
+    bool second = false;
+    TensorView out2, scale2;
 
     // Conv / Deconv: weights packed [ceil(M / 16)][C][K][K][16] (zero padded) at weightOffset;
     // bias[M] at biasOffset, beta[M] at betaOffset (all in the Constants space).
@@ -95,6 +100,13 @@ struct PlanStep {
     bool flowGrid = false;            // GridSample: in[1] is the flow [N, 2, Ho, Wo]
 
     uint64_t macs = 0;                // multiply-adds (Conv / Deconv), for reporting
+    bool encoder = false;             // batch n depends only on picture n (the feature encoder)
+};
+
+// Encoder outputs that later steps read: after a run on (A, B), batch 1 (B's features) can be
+// moved to batch 0 for a run on (B, C), so the encoder only computes C (RifeNet EncoderReuse).
+struct BatchCarry {
+    uint64_t from = 0, to = 0, elements = 0;   // arena offsets, fp16 elements
 };
 
 struct Plan {
@@ -103,6 +115,8 @@ struct Plan {
     std::vector<float> constants;      // Constants space
     std::vector<PlanStep> steps;
     TensorView input, output;          // dense, Input / Output spaces
+    std::vector<BatchCarry> encoderCarry;
+    bool encoderReusable = false;      // encoder steps are Conv / Deconv with batch 2 only
     uint64_t totalMacs = 0;
     std::string summary;
 };
