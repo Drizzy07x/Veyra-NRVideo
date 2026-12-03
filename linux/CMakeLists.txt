@@ -139,6 +139,14 @@ veyra_add_spirv_shader(RifeNetConv OUTPUT RifeNetConvSplit4 DEFINES RIFE_PIXELS=
 veyra_add_spirv_shader(RifeNetConv OUTPUT RifeNetConvSplit16 DEFINES RIFE_PIXELS=16 RIFE_SPLIT=16 ${VEYRA_RIFE_FLAGS})
 veyra_add_spirv_shader(RifeNetDeconv2x ${VEYRA_RIFE_FLAGS})
 veyra_add_spirv_shader(RifeNetDeconv2x OUTPUT RifeNetDeconv2xOct4 DEFINES RIFE_OCT=4 ${VEYRA_RIFE_FLAGS})
+# Cooperative-matrix convolution: needs the vk:: HLSL headers that ship with DXC.
+get_filename_component(VEYRA_DXC_DIR "${VEYRA_DXC}" DIRECTORY)
+if(EXISTS "${VEYRA_DXC_DIR}/../include/hlsl/vk/khr/cooperative_matrix.h")
+  veyra_add_spirv_shader(RifeNetConvCoop PROFILE cs_6_2
+    FLAGS -enable-16bit-types -HV 2021 -I "${VEYRA_DXC_DIR}/../include/hlsl")
+else()
+  message(STATUS "Veyra Linux: DXC without vk/khr/cooperative_matrix.h; RIFE convolutions use the FMA kernels only")
+endif()
 foreach(shader IN ITEMS RifeNetEltwise RifeNetResize RifeNetGridSample)
   veyra_add_spirv_shader(${shader} ${VEYRA_RIFE_FLAGS})
 endforeach()

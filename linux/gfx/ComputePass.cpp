@@ -36,7 +36,7 @@ bool readWords(const std::string& path, std::vector<uint32_t>& words)
 
 } // namespace
 
-bool ComputePass::create(VulkanContext& context, const std::string& spirvPath, std::string& error)
+bool ComputePass::create(VulkanContext& context, const std::string& spirvPath, std::string& error, uint32_t requiredSubgroupSize)
 {
     destroy();
     context_ = &context;
@@ -95,6 +95,12 @@ bool ComputePass::create(VulkanContext& context, const std::string& spirvPath, s
     pipeInfo.stage.module = module_;
     pipeInfo.stage.pName = "main";
     pipeInfo.layout = layout_;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    if (requiredSubgroupSize) {
+        subgroup.requiredSubgroupSize = requiredSubgroupSize;
+        pipeInfo.stage.pNext = &subgroup;
+        pipeInfo.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipeline_);
     if (r != VK_SUCCESS) {
         error = std::format("{}: vkCreateComputePipelines {}", name_, vkResultName(r));

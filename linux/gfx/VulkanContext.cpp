@@ -293,6 +293,53 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     std::vector<const char*> extensions{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
     if (desc.presentation) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
+    // Cooperative matrices (frame generation convolutions): 16x16x16 fp16 x fp16 -> fp32 per
+    // subgroup of 64 lanes, with a compute subgroup size that can be required.
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    {
+        uint32_t count = 0;
+        vkEnumerateDeviceExtensionProperties(physical_, nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        vkEnumerateDeviceExtensionProperties(physical_, nullptr, &count, available.data());
+        bool hasCoop = false;
+        for (const auto& e : available) hasCoop |= std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR supportedCoop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supportedCoop;
+        if (hasCoop) vkGetPhysicalDeviceFeatures2(physical_, &query);
+        VkPhysicalDeviceSubgroupSizeControlProperties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props.pNext = &sizes;
+        vkGetPhysicalDeviceProperties2(physical_, &props);
+        bool f16x16 = false;
+        auto listCoop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+            vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+        if (hasCoop && supportedCoop.cooperativeMatrix && listCoop) {
+            uint32_t n = 0;
+            listCoop(physical_, &n, nullptr);
+            std::vector<VkCooperativeMatrixPropertiesKHR> configs(n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+            listCoop(physical_, &n, configs.data());
+            for (const auto& c : configs)
+                f16x16 |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                          c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                          c.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+        }
+        const bool wave64 = s13.subgroupSizeControl && s13.computeFullSubgroups && sizes.maxSubgroupSize >= 64 &&
+                            sizes.minSubgroupSize <= 64 && (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        if (f16x16 && wave64 && s12.vulkanMemoryModel && s12.vulkanMemoryModelDeviceScope && e12.shaderFloat16 &&
+            e11.storageBuffer16BitAccess) {
+            extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            coop.cooperativeMatrix = VK_TRUE;
+            coop.pNext = enable.pNext;
+            enable.pNext = &coop;
+            e12.vulkanMemoryModel = VK_TRUE;
+            e12.vulkanMemoryModelDeviceScope = s12.vulkanMemoryModelDeviceScope;
+            e13.subgroupSizeControl = VK_TRUE;
+            e13.computeFullSubgroups = VK_TRUE;
+            coopMatrix64_ = true;
+        }
+    }
+
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queueInfo.queueFamilyIndex = queueFamily_;
@@ -330,9 +377,9 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     }
     nextValue_ = 0;
     float16Storage_ = e12.shaderFloat16 && e11.storageBuffer16BitAccess;
-    log::info(kComponent, std::format("device created queueFamily={} presentation={} storageReadWithoutFormat={} float16={} storage16={}",
-        queueFamily_, desc.presentation ? 1 : 0, enable.features.shaderStorageImageReadWithoutFormat ? 1 : 0,
-        e12.shaderFloat16 ? 1 : 0, e11.storageBuffer16BitAccess ? 1 : 0));
+    log::info(kComponent, std::format("device created queueFamily={} presentation={} storageReadWithoutFormat={} float16={} storage16={} "
+        "coopMatrix64={}", queueFamily_, desc.presentation ? 1 : 0, enable.features.shaderStorageImageReadWithoutFormat ? 1 : 0,
+        e12.shaderFloat16 ? 1 : 0, e11.storageBuffer16BitAccess ? 1 : 0, coopMatrix64_ ? 1 : 0));
     return true;
 }
 

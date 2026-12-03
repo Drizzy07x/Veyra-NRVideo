@@ -46,7 +46,9 @@ public:
     ComputePass(const ComputePass&) = delete;
     ComputePass& operator=(const ComputePass&) = delete;
 
-    bool create(VulkanContext& context, const std::string& spirvPath, std::string& error);
+    // requiredSubgroupSize: 0 = the driver's choice; otherwise the compute subgroup size the
+    // pipeline must run with (VK_EXT_subgroup_size_control, full subgroups).
+    bool create(VulkanContext& context, const std::string& spirvPath, std::string& error, uint32_t requiredSubgroupSize = 0);
     void destroy();
     bool valid() const { return pipeline_ != VK_NULL_HANDLE; }
 

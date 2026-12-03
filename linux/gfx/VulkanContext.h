@@ -103,6 +103,8 @@ public:
     const AdapterInfo& adapter() const { return adapter_; }
     // shaderFloat16 + storageBuffer16BitAccess enabled (fp16 storage buffers in shaders).
     bool float16Storage() const { return float16Storage_; }
+    // VK_KHR_cooperative_matrix 16x16x16 fp16 -> fp32 enabled, with 64-lane compute subgroups.
+    bool cooperativeMatrix64() const { return coopMatrix64_; }
     uint32_t commandSlotCount() const { return uint32_t(slots_.size()); }
     // VK_KHR_push_descriptor: passes bind per dispatch without descriptor pools.
     PFN_vkCmdPushDescriptorSetKHR pushDescriptorSet = nullptr;
@@ -167,6 +169,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     bool float16Storage_ = false;
+    bool coopMatrix64_ = false;
     uint32_t queueFamily_ = 0;
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     uint64_t nextValue_ = 0;

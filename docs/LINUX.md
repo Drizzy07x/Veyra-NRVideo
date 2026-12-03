@@ -6,10 +6,11 @@ shaders** with the Windows build; DXC compiles them to SPIR-V instead of DXIL.
 The Windows build is untouched: the root `CMakeLists.txt` enters `linux/` only
 on non-Windows hosts.
 
-Status (2026-12-02): playback, the vendor-neutral effects (with .cube LUTs and
+Status (2026-12-03): playback, the vendor-neutral effects (with .cube LUTs and
 beauty),
 audio, the UI, export, live recording, a v4l2loopback virtual camera, hardware
-decode and V4L2 capture are ported. The vendor AI features of the Windows app
+decode and V4L2 capture are ported; frame generation (RIFE on Vulkan) works
+for export and file playback. The vendor AI features of the Windows app
 are not (see below). Everything listed was tested on one machine except where
 the table at the end says otherwise.
 
@@ -87,14 +88,74 @@ FFmpeg demux/decode (VA-API or software)  or  V4L2 capture
 - **Capture**: native V4L2 (mmap streaming), NV12 direct, YUYV via swscale,
   MJPEG via libavcodec, colorimetry from the driver. Live mode shows the
   newest frame and drops the oldest when the queue is full.
+- **Frame generation (RIFE)** for export and file playback, see below.
+
+## Frame generation
+
+Practical-RIFE (hzwer, MIT) between consecutive pictures of the effect chain,
+the same models the Windows RIFE backend uses, run natively on Vulkan compute
+(no ONNX Runtime):
+
+```
+fg/OnnxEval     CPU evaluator of the RIFE export op set: folds what does not
+                depend on the pictures (shapes, backwarp grid) and is the
+                reference for the GPU kernels
+fg/RifePlan     the graph planned for one input size: fp16 activation arena
+                with lifetime-based reuse, reshape/split/transpose/channel
+                concat as views, Conv+beta+residual+LeakyRelu and
+                ConvTranspose+DepthToSpace fused, GridSample grid computed
+                from the flow in fp32, dead steps dropped
+fg/RifeVk       the kernels: shaders/RifeNet*.hlsl
+fg/FrameInterpolator  sRGB packing (RIFE is trained on display-referred
+                pictures; the chain is linear), the Windows motion-compensated
+                shot-change test (a cut shows the later picture), a slot ring
+```
+
+**Models** (not in the repository): the vs-mlrt "v2" ONNX exports from
+[AmusementClub/vs-mlrt, release external-models](https://github.com/AmusementClub/vs-mlrt/releases/tag/external-models):
+`rife_v4.26.7z` (2X default) and `rife_v4.22_lite.7z` (3X default, like
+Windows). Put the files from the archives' `rife_v2/` folders,
+`rife_v4.26.onnx` and `rife_v4.22_lite.onnx`, in
+`~/.local/share/Veyra/models/rife` (or any model folder of the Beauty search
+order, or `--fg-model <file>`). The `rife/` folders of the same archives hold
+another layout (input grid outside the graph) and are not supported.
+
+**Export**: `veyra in.mkv --export out.mkv --fg 2|3` writes 1 or 2 generated
+pictures between source frames at 2x / 3x the frame rate.
+
+**Playback** (`--fg 2|3`, G cycles off/2X/3X): source pictures go through the
+effects up to three frames ahead of their time; each RIFE run is spread over
+several display refreshes (budget: refresh interval minus 2.5 ms, against
+per-step GPU times measured on the first run) because one run costs more than
+a refresh and shares the queue with Qt Quick. A picture that cannot be ready
+in time is not computed, one that is not ready when the next is due is
+skipped (the stats line counts them); source frames never wait. Live sources
+(capture) are not interpolated: the pictures between A and B need B, and a
+live source has no frame ahead of the shown one.
+
+Cost on an RX 7700 (RADV), rife_v4.26: 25.7 ms per picture at 1920x1088
+(convolutions 14.7, resize 3.2, deconvolution 2.9, element-wise 2.5,
+grid sample 2.5), 17 ms at 1280x704. So 720p 30 fps plays at 60 pictures/s
+with 2X; 1080p 30 fps generates about 13 of 30 pictures/s at 60 Hz.
+An experimental cooperative-matrix convolution (`VEYRA_FG_COOP=1`,
+shaders/RifeNetConvCoop.hlsl) is correct but slower on this GPU.
+
+Checks: `--selftest` compares the GPU network with the CPU reference at
+512x256 (max difference 7.5e-4) and times 1920x1088;
+`tools/rife_models/check_cpu_eval.py` checks the CPU reference against ONNX
+Runtime (7e-7); `tools/rife_models/check_interpolation.py` exports a 30 fps
+panning clip with a known answer back to 60 fps: 42.2 dB luma PSNR against the
+dropped frames (blend 31.6 dB, repeat 26.4 dB), better than blending in every
+pair.
 
 ## Not ported
 
 | Feature | Why not (yet) |
 | --- | --- |
 | NVIDIA NGX (DLSS SR/RR, RTX Video, DLSS-G) | Windows D3D12 runtime; NVIDIA ships no RTX Video for Linux. Not testable here (AMD GPU). |
-| AMD AI denoise (ZLUDA + NGX worker), AMF video SR, XeSS SR/FG, FSR FG, VFG, RIFE (DirectML) | Windows-only DLLs/APIs. A Linux frame generator would be a new implementation (e.g. RIFE on a Vulkan inference runtime), not a port. |
-| HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames; without frame generation there is nothing to protect. |
+| AMD AI denoise (ZLUDA + NGX worker), AMF video SR, XeSS SR/FG, FSR FG, VFG | Windows-only DLLs/APIs. Frame generation on Linux is RIFE on Vulkan (above). |
+| Frame generation for live capture | Needs the network well under one frame time (1080p60: < 8 ms; now 25.7 ms) and one frame of added latency. |
+| HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames from game/console capture; Linux generates frames for files only. |
 | HDR output | Qt Quick can request an HDR swapchain (`QSG_RHI_HDR`), but the monitor here reports "HDR: incapable", so it cannot be verified; HDR sources are tone-mapped to SDR. |
 | Live translation | Needs sherpa-onnx for Linux and its models (downloads) plus an audio tap; the UI side is Qt. |
 | Moonlight, PS5 Remote Play (Chiaki), Xbox streaming | Network sources that need the user's host/console to test; not started. |

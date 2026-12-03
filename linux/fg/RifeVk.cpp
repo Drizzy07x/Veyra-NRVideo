@@ -5,6 +5,7 @@
 #include "common/Log.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <map>
@@ -105,6 +106,12 @@ struct RifeNet::Impl {
     enum ConvVariant { Plain, PlainOct4, Split4, Split16, Deconv2x, Deconv2xOct4, VariantCount };
     gfx::ComputePass convs[VariantCount];
     gfx::ComputePass eltwise, resize, grid;
+    // Cooperative-matrix convolution (shaders/RifeNetConvCoop.hlsl) and its fp16 weight blocks.
+    gfx::ComputePass coopConv;
+    gfx::Buffer weightsH, stagingH;
+    std::vector<uint16_t> halfWeights;
+    std::vector<uint32_t> coopOffset;   // per step: fp16 block offset, or kNoCoop
+    static constexpr uint32_t kNoCoop = 0xffffffffu;
     bool ok = false;
     VkQueryPool queries = VK_NULL_HANDLE;
     uint32_t queryCount = 0;
@@ -150,7 +157,58 @@ struct RifeNet::Impl {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(context->physicalDevice(), &props);
         timestampPeriodNs = props.limits.timestampPeriod;
+        prepareCoop(dir);
         return true;
+    }
+
+    // Experimental, opt-in (VEYRA_FG_COOP=1): cooperative-matrix convolutions where the device has
+    // them (16x16x16 fp16, 64 lanes) and the layer has >= 16 channels in and out. Correct (same
+    // self-test), but on an RX 7700 they are slower than the FMA kernels (23.8 vs 14.6 ms of
+    // convolution at 1920x1088): gathering NCHW input into groupshared tiles costs more than the
+    // matrix units save. A channel-blocked, zero-bordered layout would let the tiles load directly.
+    void prepareCoop(const std::filesystem::path& dir)
+    {
+        coopOffset.assign(plan.steps.size(), kNoCoop);
+        const char* env = std::getenv("VEYRA_FG_COOP");
+        const std::filesystem::path spv = dir / "RifeNetConvCoop.spv";
+        std::error_code ec;
+        if (!context->cooperativeMatrix64() || !env || std::string(env) != "1" || !std::filesystem::is_regular_file(spv, ec)) return;
+        std::string error;
+        if (!coopConv.create(*context, spv.string(), error, 64)) {
+            log::warn(kComponent, "cooperative-matrix convolution unavailable: " + error);
+            return;
+        }
+        halfWeights.clear();
+        uint32_t used = 0;
+        for (size_t i = 0; i < plan.steps.size(); ++i) {
+            const PlanStep& st = plan.steps[i];
+            const uint32_t m = uint32_t(st.out.dims[1]), c = uint32_t(st.source.dims[1]), kk = st.kernel * st.kernel;
+            if (st.op != StepOp::Conv || m < 16 || c < 16) continue;
+            // [ocTile16][tap][cBlock][16 c][16 oc] fp16, zero padded, from [ocg16][C][tap][16] fp32.
+            const uint32_t ocTiles = (m + 31) / 32 * 2, cBlocks = (c + 15) / 16;
+            coopOffset[i] = uint32_t(halfWeights.size());
+            halfWeights.resize(halfWeights.size() + size_t(ocTiles) * kk * cBlocks * 256, 0);
+            uint16_t* dst = halfWeights.data() + coopOffset[i];
+            for (uint32_t oc = 0; oc < m; ++oc)
+                for (uint32_t ic = 0; ic < c; ++ic)
+                    for (uint32_t t = 0; t < kk; ++t) {
+                        const float w = plan.constants[size_t(st.weightOffset) + ((size_t(oc / 16) * c + ic) * kk + t) * 16 + oc % 16];
+                        const _Float16 h = _Float16(w);
+                        uint16_t b;
+                        std::memcpy(&b, &h, 2);
+                        dst[((size_t(oc / 16) * kk + t) * cBlocks + ic / 16) * 256 + (ic % 16) * 16 + oc % 16] = b;
+                    }
+            ++used;
+        }
+        const VkDeviceSize bytes = std::max<VkDeviceSize>(VkDeviceSize(halfWeights.size()) * 2, 16);
+        if (!used || !context->createBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, weightsH, "rife-weights-f16") ||
+            !context->createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, stagingH, "rife-weights-f16-staging") || !stagingH.mapped) {
+            coopOffset.assign(plan.steps.size(), kNoCoop);
+            coopConv.destroy();
+            return;
+        }
+        std::memcpy(stagingH.mapped, halfWeights.data(), halfWeights.size() * 2);
+        log::info(kComponent, std::format("{} cooperative-matrix convolutions ({:.1f} MB fp16 weights)", used, double(bytes) / 1048576.0));
     }
 
     void release()
@@ -158,6 +216,9 @@ struct RifeNet::Impl {
         if (!context) return;
         context->waitIdle();
         for (auto& c : convs) c.destroy();
+        coopConv.destroy();
+        context->destroyBuffer(weightsH);
+        context->destroyBuffer(stagingH);
         eltwise.destroy();
         resize.destroy();
         grid.destroy();
@@ -168,8 +229,8 @@ struct RifeNet::Impl {
         constantsUploaded = false;
     }
 
-    // The same six bindings for every kernel (shaders/RifeNet.hlsli).
-    void bindings(gfx::PassResource (&r)[6]) const
+    // The same bindings for every kernel (shaders/RifeNet.hlsli; t4 only for the cooperative-matrix conv).
+    void bindings(gfx::PassResource (&r)[7]) const
     {
         using gfx::PassResource;
         r[0] = PassResource::srvBuffer(0, arena.buffer);
@@ -178,11 +239,12 @@ struct RifeNet::Impl {
         r[3] = PassResource::srvBuffer(3, input.buffer);
         r[4] = PassResource::uavBuffer(0, arena.buffer);
         r[5] = PassResource::uavBuffer(1, output.buffer);
+        r[6] = PassResource::srvBuffer(4, weightsH.buffer ? weightsH.buffer : constants.buffer);
     }
 
-    bool dispatchStep(const gfx::CommandFrame& frame, const PlanStep& s)
+    bool dispatchStep(const gfx::CommandFrame& frame, const PlanStep& s, size_t index)
     {
-        gfx::PassResource r[6];
+        gfx::PassResource r[7];
         bindings(r);
         switch (s.op) {
         case StepOp::Conv:
@@ -216,6 +278,14 @@ struct RifeNet::Impl {
             c.ocGroups = (c.outChannels + 15) / 16;
             c.alpha = bits(s.alpha);
             const uint64_t pixels = uint64_t(c.outH) * c.outW;
+            if (coopOffset[index] != kNoCoop) {
+                c.weightOffset4 = coopOffset[index];
+                c.ocGroups = (c.outChannels + 31) / 32;
+                uint32_t gx = 0, gy = 0;
+                splitGroups((pixels + 63) / 64, gx, gy);
+                c.groupsX = gx;
+                return coopConv.dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]) * c.ocGroups);
+            }
             const uint64_t batchGroups = uint64_t(s.out.dims[0]) * c.ocGroups;
             ConvVariant variant = c.outChannels <= 4 ? PlainOct4 : Plain;
             uint32_t perGroup = 64;
@@ -307,6 +377,10 @@ struct RifeNet::Impl {
         if (!constantsUploaded) {
             const VkBufferCopy copy{0, 0, VkDeviceSize(plan.constants.size()) * 4};
             vkCmdCopyBuffer(cmd, staging.buffer, constants.buffer, 1, &copy);
+            if (weightsH.buffer) {
+                const VkBufferCopy half{0, 0, VkDeviceSize(halfWeights.size()) * 2};
+                vkCmdCopyBuffer(cmd, stagingH.buffer, weightsH.buffer, 1, &half);
+            }
             memoryBarrier(cmd);
             constantsUploaded = true;
         }
@@ -316,7 +390,7 @@ struct RifeNet::Impl {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, 0);
         }
         for (size_t i = begin; i < end; ++i) {
-            if (!dispatchStep(frame, plan.steps[i])) {
+            if (!dispatchStep(frame, plan.steps[i], i)) {
                 log::error(kComponent, std::format("dispatch failed at step {} ({})", i, plan.steps[i].name));
                 return false;
             }
