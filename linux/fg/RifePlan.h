@@ -34,6 +34,8 @@ enum class Space : uint32_t {
     Constants = 1,  // fp32 weights, biases, folded tensors
     Input = 2,      // fp32 model input [1, 7, H, W]
     Output = 3,     // fp32 model output [1, 3, H, W]
+    Warp = 4,       // Resize operand part only: computed on read by the step's warp
+                    // (offset = n << 16 | first channel of the warped tensor)
 };
 
 // Offsets and strides in elements of the view's space.
@@ -98,6 +100,14 @@ struct PlanStep {
     bool alignCorners = false;        // Resize (align_corners mode) / GridSample
     bool border = true;               // GridSample padding: border (else zeros)
     bool flowGrid = false;            // GridSample: in[1] is the flow [N, 2, Ho, Wo]
+
+    // Resize: a flow-grid GridSample folded into this step (its output was only read here):
+    // source parts in Space::Warp are sampled from warpSource at base grid + warpFlow * scale.
+    bool hasWarp = false;
+    Operand warpSource;
+    TensorView warpFlow;
+    float warpScaleX = 1, warpScaleY = 1;
+    bool warpAlign = false, warpBorder = true;
 
     uint64_t macs = 0;                // multiply-adds (Conv / Deconv), for reporting
     bool encoder = false;             // batch n depends only on picture n (the feature encoder)

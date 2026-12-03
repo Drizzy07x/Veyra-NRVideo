@@ -207,6 +207,8 @@ void benchModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std
         log::warn(kComponent, std::format("fg bench {}: run failed", net.modelName()));
         return;
     }
+    std::vector<double> steps;
+    net.readStepTimings(steps);
     net.setProfiling(false);
     // Totals: runs recorded back to back in one submission (an idle GPU lowers its clocks
     // between submissions), timestamps around each; the fastest per encoder reuse mode.
@@ -253,10 +255,9 @@ void benchModel(gfx::VulkanContext& ctx, const std::string& shaderDir, const std
             k.macs ? std::format("({:.0f} GMAC/s)", double(k.macs) / (k.ms * 1e6)) : std::string());
     log::info(kComponent, std::format("fg bench {} {}x{}: {:.2f} ms per frame (plan {:.0f} ms){}; encoder reuse: {:.2f} ms "
         "consecutive pair, {:.2f} ms same pair", net.modelName(), w, h, total, planMs, detail, shift, same));
-    std::vector<double> steps;
-    // VEYRA_FG_STEP_TIMES=1 lists the 25 slowest steps, =all every step.
+    // VEYRA_FG_STEP_TIMES=1 lists the 25 slowest steps (of the profiled run), =all every step.
     const char* listSteps = std::getenv("VEYRA_FG_STEP_TIMES");
-    if (listSteps && net.readStepTimings(steps)) {
+    if (listSteps && !steps.empty()) {
         const size_t shown = std::string(listSteps) == "all" ? steps.size() : std::min<size_t>(steps.size(), 25);
         std::vector<size_t> order(steps.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;

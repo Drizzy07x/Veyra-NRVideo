@@ -50,6 +50,10 @@ constexpr uint32_t kNoStorage = std::numeric_limits<uint32_t>::max();
 template <typename F> void forEachRead(const PlanStep& s, F&& fn)
 {
     for (const auto& p : s.source.parts) fn(p);
+    if (s.hasWarp) {
+        for (const auto& p : s.warpSource.parts) fn(p);
+        fn(s.warpFlow);
+    }
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -61,6 +65,10 @@ template <typename F> void forEachRead(const PlanStep& s, F&& fn)
 template <typename F> void forEachView(PlanStep& s, F&& fn)
 {
     for (auto& p : s.source.parts) fn(p);
+    if (s.hasWarp) {
+        for (auto& p : s.warpSource.parts) fn(p);
+        fn(s.warpFlow);
+    }
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -278,6 +286,7 @@ private:
     bool planConv(size_t index, std::string& error);
     bool planNode(size_t index, std::string& error);
     void eliminateDeadSteps();
+    void foldWarps();
     bool allocate(std::string& error);
 
     const OnnxModel& model_;
@@ -725,6 +734,58 @@ bool Planner::planNode(size_t index, std::string& error)
     return false;
 }
 
+// A flow-grid GridSample whose output only downscaling Resize steps read (through channel
+// parts with the batch fixed) is not run: those Resize steps sample the warp themselves at
+// the points they need, instead of reading a full-resolution warped copy.
+void Planner::foldWarps()
+{
+    std::vector<bool> drop(plan_.steps.size(), false);
+    for (size_t i = 0; i < plan_.steps.size(); ++i) {
+        const PlanStep& g = plan_.steps[i];
+        if (g.op != StepOp::GridSample || !g.flowGrid || g.out.space != Space::Arena || g.source.parts.size() > 4) continue;
+        const uint32_t storage = g.out.storage;
+        std::vector<size_t> readers;
+        bool foldable = true;
+        for (size_t j = 0; j < plan_.steps.size() && foldable; ++j) {
+            if (j == i || drop[j]) continue;
+            const PlanStep& r = plan_.steps[j];
+            bool reads = false;
+            forEachRead(r, [&](const TensorView& v) { reads = reads || (v.space == Space::Arena && v.storage == storage); });
+            if (r.out.space == Space::Arena && r.out.storage == storage) foldable = false;   // another writer
+            if (!reads) continue;
+            if (j < i || r.op != StepOp::Resize || r.hasWarp || r.alignCorners || r.scaleX >= 1.0f || r.scaleY >= 1.0f) { foldable = false; break; }
+            for (const auto& p : r.source.parts)
+                if (p.space == Space::Arena && p.storage == storage && p.dims[0] != 1) foldable = false;
+            readers.push_back(j);
+        }
+        if (!foldable || readers.empty()) continue;
+        const int64_t plane = g.out.dims[2] * g.out.dims[3], batch = g.out.dims[1] * plane;
+        for (const size_t j : readers) {
+            PlanStep& r = plan_.steps[j];
+            for (auto& p : r.source.parts) {
+                if (p.space != Space::Arena || p.storage != storage) continue;
+                const int64_t rel = int64_t(p.offset) - int64_t(g.out.offset);
+                const int64_t n = rel / batch, c = (rel % batch) / plane;
+                p.space = Space::Warp;
+                p.storage = 0;
+                p.offset = uint64_t(n << 16 | c);
+            }
+            r.hasWarp = true;
+            r.warpSource = g.source;
+            r.warpFlow = g.in[1];
+            r.warpScaleX = g.scaleX;
+            r.warpScaleY = g.scaleY;
+            r.warpAlign = g.alignCorners;
+            r.warpBorder = g.border;
+        }
+        drop[i] = true;
+    }
+    std::vector<PlanStep> kept;
+    for (size_t i = 0; i < plan_.steps.size(); ++i)
+        if (!drop[i]) kept.push_back(std::move(plan_.steps[i]));
+    plan_.steps = std::move(kept);
+}
+
 void Planner::eliminateDeadSteps()
 {
     std::set<uint32_t> live;
@@ -959,6 +1020,7 @@ bool Planner::run(uint32_t height, uint32_t width, std::string& error)
         emit(s);
     }
     eliminateDeadSteps();
+    foldWarps();
     if (!allocate(error)) return false;
 
     plan_.summary = std::format("{}x{}: {} steps, fp16 arena {:.1f} MB, constants {:.1f} MB, {:.2f} GMAC",
