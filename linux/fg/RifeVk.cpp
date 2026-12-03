@@ -439,8 +439,9 @@ struct RifeNet::Impl {
             uint32_t gx = 0, gy = 0;
             splitGroups((uint64_t(c.outH) * c.outW + 63) / 64, gx, gy);
             c.groupsX = gx;
-            if (gy != 1) return false; // the batch is the z dimension
-            return grid.dispatch(frame, r, &c, sizeof(c), gx, 1, uint32_t(s.out.dims[0]));
+            // The shader takes the pixel from group.y * groupsX + group.x and the batch from z, so
+            // pictures above 65535 x 64 pixels (4K) use a second row of groups.
+            return grid.dispatch(frame, r, &c, sizeof(c), gx, gy, uint32_t(s.out.dims[0]));
         }
         }
         return false;
@@ -537,6 +538,7 @@ VkBuffer RifeNet::inputBuffer() const { return impl_->ok ? impl_->input.buffer :
 VkBuffer RifeNet::outputBuffer() const { return impl_->ok ? impl_->output.buffer : VK_NULL_HANDLE; }
 bool RifeNet::record(const gfx::CommandFrame& frame) { return impl_->record(frame, 0, impl_->plan.steps.size()); }
 void RifeNet::setEncoderReuse(EncoderReuse reuse) { impl_->reuse = reuse; }
+void RifeNet::forgetUploads() { impl_->constantsUploaded = false; }
 bool RifeNet::encoderReusable() const { return impl_->ok && impl_->plan.encoderReusable; }
 bool RifeNet::recordSteps(const gfx::CommandFrame& frame, size_t begin, size_t end) { return impl_->record(frame, begin, end); }
 size_t RifeNet::stepCount() const { return impl_->plan.steps.size(); }

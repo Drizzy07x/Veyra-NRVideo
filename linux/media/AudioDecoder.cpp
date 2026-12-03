@@ -28,9 +28,30 @@ std::string averror(int code)
 
 AudioDecoder::~AudioDecoder() { close(); }
 
+bool AudioDecoder::setupResampler(const AVChannelLayout& layout, int rate, int format)
+{
+    swr_free(&swr_);
+    av_channel_layout_uninit(&swrLayout_);
+    swrRate_ = 0;
+    swrFormat_ = -1;
+    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    if (swr_alloc_set_opts2(&swr_, &stereo, AV_SAMPLE_FMT_FLT, int(rate_), &layout, AVSampleFormat(format), rate, 0, nullptr) < 0 ||
+        swr_init(swr_) < 0) {
+        swr_free(&swr_);
+        return false;
+    }
+    if (av_channel_layout_copy(&swrLayout_, &layout) < 0) return false;
+    swrRate_ = rate;
+    swrFormat_ = format;
+    return true;
+}
+
 void AudioDecoder::close()
 {
     swr_free(&swr_);
+    av_channel_layout_uninit(&swrLayout_);
+    swrRate_ = 0;
+    swrFormat_ = -1;
     av_frame_free(&frame_);
     av_packet_free(&packet_);
     avcodec_free_context(&codec_);
@@ -48,6 +69,7 @@ bool AudioDecoder::open(const std::string& path, std::string& error)
     }
     if ((r = avformat_find_stream_info(format_, nullptr)) < 0) {
         error = "stream info: " + averror(r);
+        close();
         return false;
     }
     const AVCodec* decoder = nullptr;
@@ -64,20 +86,20 @@ bool AudioDecoder::open(const std::string& path, std::string& error)
     codec_ = avcodec_alloc_context3(decoder);
     if (!codec_ || avcodec_parameters_to_context(codec_, stream->codecpar) < 0) {
         error = "codec context";
+        close();
         return false;
     }
     codec_->pkt_timebase = stream->time_base;
     if ((r = avcodec_open2(codec_, decoder, nullptr)) < 0) {
         error = std::format("open {}: {}", decoder->name, averror(r));
+        close();
         return false;
     }
     timeBase_ = av_q2d(stream->time_base);
     rate_ = uint32_t(codec_->sample_rate);
-    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    r = swr_alloc_set_opts2(&swr_, &stereo, AV_SAMPLE_FMT_FLT, codec_->sample_rate, &codec_->ch_layout, codec_->sample_fmt,
-        codec_->sample_rate, 0, nullptr);
-    if (r < 0 || swr_init(swr_) < 0) {
+    if (!setupResampler(codec_->ch_layout, codec_->sample_rate, codec_->sample_fmt)) {
         error = "swresample init";
+        close();
         return false;
     }
     packet_ = av_packet_alloc();
@@ -100,11 +122,7 @@ bool AudioDecoder::seek(double seconds)
         return false;
     }
     avcodec_flush_buffers(codec_);
-    swr_free(&swr_);
-    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    swr_alloc_set_opts2(&swr_, &stereo, AV_SAMPLE_FMT_FLT, codec_->sample_rate, &codec_->ch_layout, codec_->sample_fmt,
-        codec_->sample_rate, 0, nullptr);
-    swr_init(swr_);
+    setupResampler(codec_->ch_layout, codec_->sample_rate, codec_->sample_fmt);   // drops buffered samples
     draining_ = false;
     trimBefore_ = seconds;
     nextPts_ = seconds;
@@ -115,6 +133,13 @@ bool AudioDecoder::convert(AVFrame* frame, AudioChunk& out)
 {
     double pts = nextPts_;
     if (frame->best_effort_timestamp != AV_NOPTS_VALUE) pts = frame->best_effort_timestamp * timeBase_;
+    // A stream may change layout or rate mid-file (broadcast 5.1 <-> stereo, HE-AAC): swresample
+    // would read planes the frame does not have. Rebuild it for the frame (output stays rate_).
+    if (!swr_ || frame->sample_rate != swrRate_ || frame->format != swrFormat_ ||
+        av_channel_layout_compare(&frame->ch_layout, &swrLayout_) != 0) {
+        if (frame->ch_layout.nb_channels <= 0 || frame->sample_rate <= 0 ||
+            !setupResampler(frame->ch_layout, frame->sample_rate, frame->format)) return false;
+    }
     const int maxOut = swr_get_out_samples(swr_, frame->nb_samples);
     out.samples.resize(size_t(std::max(maxOut, 0)) * kChannels);
     uint8_t* dst = reinterpret_cast<uint8_t*>(out.samples.data());

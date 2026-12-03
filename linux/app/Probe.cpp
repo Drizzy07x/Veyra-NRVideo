@@ -8,6 +8,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -26,6 +27,9 @@ int runProbe(const std::string& path)
     std::vector<Span> spans(format->nb_streams);
     AVPacket* p = av_packet_alloc();
     while (av_read_frame(format, p) >= 0) {
+        // Some demuxers add streams while reading (MPEG-TS with a late PMT).
+        if (p->stream_index < 0) { av_packet_unref(p); continue; }
+        if (size_t(p->stream_index) >= spans.size()) spans.resize(std::max<size_t>(format->nb_streams, size_t(p->stream_index) + 1));
         Span& s = spans[size_t(p->stream_index)];
         ++s.packets;
         if (p->flags & AV_PKT_FLAG_KEY) ++s.keys;
@@ -43,9 +47,10 @@ int runProbe(const std::string& path)
     for (unsigned i = 0; i < format->nb_streams; ++i) {
         const AVStream* st = format->streams[i];
         const AVCodecParameters* par = st->codecpar;
-        const Span& s = spans[i];
+        const Span s = i < spans.size() ? spans[i] : Span{};
         const double tb = av_q2d(st->time_base);
-        const double begin = s.packets ? s.first * tb : 0, end = s.packets ? (s.last + s.lastDuration) * tb : 0;
+        const bool timed = s.packets && s.first != INT64_MAX;   // packets without any pts have no span
+        const double begin = timed ? s.first * tb : 0, end = timed ? (s.last + s.lastDuration) * tb : 0;
         if (par->codec_type == AVMEDIA_TYPE_VIDEO)
             std::printf("stream %u video %s %dx%d packets=%llu keyframes=%llu span=%.3f..%.3fs\n", i, avcodec_get_name(par->codec_id),
                 par->width, par->height, (unsigned long long)s.packets, (unsigned long long)s.keys, begin, end);

@@ -664,6 +664,24 @@ bool VulkanContext::signalGraphics(uint64_t& signalled)
     return true;
 }
 
+bool VulkanContext::waitAsyncOnGraphics(uint64_t value)
+{
+    if (!asyncTimeline_ || value == 0) return true;
+    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    wait.semaphore = asyncTimeline_;
+    wait.value = value;
+    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submit.waitSemaphoreInfoCount = 1;
+    submit.pWaitSemaphoreInfos = &wait;
+    const VkResult r = vkQueueSubmit2(queue_, 1, &submit, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) {
+        log::error(kComponent, std::format("graphics wait for async {} value={}", vkResultName(r), value));
+        return false;
+    }
+    return true;
+}
+
 bool VulkanContext::allocUpload(const CommandFrame& frame, VkDeviceSize size, VkDeviceSize alignment, UploadAlloc& out)
 {
     Slot& slot = frame.async ? asyncSlots_[frame.slot] : slots_[frame.slot];

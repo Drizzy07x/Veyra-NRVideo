@@ -143,7 +143,7 @@ UiBridge::UiBridge(PlaybackEngine& engine, bool persist, QObject* parent) : QObj
     hide_.setSingleShot(true);
     hide_.setInterval(2500);
     connect(&hide_, &QTimer::timeout, this, [this] {
-        if (!hovering_ && !panelOpen_ && player_.hasMedia() && !player_.paused()) setControlsVisible(false);
+        if (!hovering_ && !panelOpen_ && player_.hasMedia() && !player_.paused() && !player_.ended()) setControlsVisible(false);
     });
     player_.mediaChanged = [this] {
         emit mediaChanged();
@@ -280,8 +280,13 @@ double UiBridge::duration() const { return player_.duration(); }
 double UiBridge::position() const { return player_.position(); }
 void UiBridge::updateInhibit()
 {
-    const bool want = player_.hasMedia() && !player_.paused();
+    const bool want = player_.hasMedia() && !player_.paused() && !player_.ended();
     if (want == (inhibitCookie_ != 0)) return;
+    // No screen saver service, or it refused: retry every 30 s, not every status tick (each try
+    // is a blocking D-Bus round trip on the GUI thread).
+    const auto now = std::chrono::steady_clock::now();
+    if (want && now < inhibitRetry_) return;
+    inhibitRetry_ = now + std::chrono::seconds(30);
     QDBusInterface saver(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
         QStringLiteral("org.freedesktop.ScreenSaver"));
     if (!saver.isValid()) return;
@@ -372,9 +377,8 @@ bool UiBridge::key(int key)
         else quit();
         return true;
     }
-    const auto before = player_.effects();
+    // Effect keys report their edit through player_.effectsChanged (saved once there).
     const bool handled = player_.handleKey(key);
-    if (!(before == player_.effects())) effectsEdited();
     emit statusChanged();
     return handled;
 }

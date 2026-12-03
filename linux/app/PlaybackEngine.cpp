@@ -72,7 +72,7 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
     simulateLive_ = !info.live && std::getenv("VEYRA_SIMULATE_LIVE") != nullptr;
     lastArrival_ = -1;
     captureOffset_ = -1;
-    decodeThread_ = std::thread([this] { decodeLoop(); });
+    fg_.forgetShown();   // the last picture belongs to the previous input
     if (options_.audio && !live()) {
         std::string audioError;
         if (audioDecoder_.open(options_.path, audioError) &&
@@ -87,6 +87,8 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
             log::info(kComponent, "no audio stream");
         }
     }
+    // After the audio setup: the decode thread reads audioActive_ (seekAudio on a loop wrap).
+    decodeThread_ = std::thread([this] { decodeLoop(); });
     if (options_.startSeconds > 0) requestSeek(options_.startSeconds);
     options_.startSeconds = 0; // only for the first input
     requestRender();
@@ -220,7 +222,7 @@ void PlaybackEngine::decodeLoop()
     const bool live = this->live();
     auto released = Clock::now();   // simulated live: frames leave at their time from here
     double dropBefore = -1.0;
-    bool wrapping = false, markDiscontinuity = false; // loop wrap -> first frame after it re-anchors the clock
+    bool markDiscontinuity = false; // loop wrap -> first frame after it re-anchors the clock
     while (!stop_) {
         std::optional<double> seek;
         uint64_t generation = 0;
@@ -240,8 +242,7 @@ void PlaybackEngine::decodeLoop()
         if (seek) {
             released = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(*seek));
             dropBefore = decoder_.seek(*seek) ? *seek : -1.0;
-            markDiscontinuity = wrapping;
-            wrapping = false;
+            markDiscontinuity = false;
             continue;
         }
         media::DecodedFrame frame;
@@ -268,10 +269,14 @@ void PlaybackEngine::decodeLoop()
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             queueMutex_.lock();
         } else if (r == media::VideoDecoder::Result::End && options_.loop) {
-            wrapping = true;
-            seekTarget_ = 0.0;
-            ++seekGeneration_;
-            seekAudio(0.0);
+            // Loop wrap in place: a seek request would clear the frames still queued (the end
+            // of the file) and the audio tail. The first frame after the wrap is marked; the
+            // player re-anchors its clock and restarts the audio when it takes that frame.
+            queueMutex_.unlock();
+            decoder_.seek(0.0);
+            queueMutex_.lock();
+            markDiscontinuity = true;
+            released = Clock::now();
         } else {
             decoderEnded_ = true;
             if (r == media::VideoDecoder::Result::Error) log::error(kComponent, "decoder stopped on error");
@@ -334,6 +339,9 @@ bool PlaybackEngine::handleKey(int key)
             else if (s.antiAlias.method == AntiAliasMethod::Fxaa) { s.antiAlias.method = AntiAliasMethod::Smaa; s.antiAlias.quality = 2; }
             else if (s.antiAlias.method == AntiAliasMethod::Smaa) { s.antiAlias.method = AntiAliasMethod::Mlaa; s.antiAlias.quality = 0; }
             else s.antiAlias.enabled = false;
+            // Temporal accumulation only exists on SMAA; leaving it set elsewhere fails validation
+            // and the key would stay stuck on SMAA T2x.
+            if (s.antiAlias.method != AntiAliasMethod::Smaa) s.antiAlias.temporal = veyra::engine::AntiAliasTemporal::Off;
             break;
         case Qt::Key_N:
             s.upscaler = s.upscaler == engine::Upscaler::Nis ? engine::Upscaler::Bilinear : engine::Upscaler::Nis;
@@ -443,7 +451,9 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
                     ++dropped_;
                 }
             }
-            if (!pending_ && !queue_.empty() && fg_.wantsSource(live()) && (!paused_ || !haveFrame_)) {
+            // Paused: still take the first picture after a seek (clock not started), as without FG.
+            if (!pending_ && !queue_.empty() && fg_.wantsSource(live()) && (!paused_ || !haveFrame_ || !clockStarted_)) {
+                if (queue_.front().discontinuity) seekAudio(queue_.front().ptsSeconds);   // loop wrap
                 pending_ = std::move(queue_.front());
                 queue_.pop_front();
                 picked = true;
@@ -475,6 +485,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
                 // frame (explicit reset, like a seek) instead of racing through it.
                 if (!queue_.empty() && queue_.front().discontinuity && !pending_) {
                     queue_.front().discontinuity = false;
+                    seekAudio(queue_.front().ptsSeconds);   // loop wrap: the audio restarts with it
                     clockStarted_ = false;
                     historyReset_ = true;
                     pending_ = std::move(queue_.front());
@@ -488,7 +499,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             fgNeedsRecord_ = pending_.has_value() || (!paused_ && (fg_.working() || (fg_.hasEntries() && untilNext <= 0.0)));
             if (paused_) waitMs = 20;
             else if (fg_.working() || pending_) waitMs = 1;   // the network advances one piece per frame
-            else waitMs = std::clamp(int(untilNext * 1000.0), 1, 20);
+            else waitMs = int(std::clamp(untilNext * 1000.0, 1.0, 20.0));   // nextEntryTime() is 1e18 when empty
         } else if (live()) waitMs = 10;   // the decode thread wakes the GUI thread (setFrameQueued)
         else if (!paused_) {
             if (queue_.empty()) waitMs = ended ? 50 : 2; // decoder behind: poll briefly
@@ -504,7 +515,7 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
     if (ended && !ended_) {
         ended_ = true;
         if (options_.exitAtEnd && quitRequested) quitRequested();
-    }
+    } else if (!ended) ended_ = false;   // a seek back from the end plays again
 
     const double windowSeconds = std::chrono::duration<double>(now - statsTime_).count();
     if (windowSeconds >= 1.0) {
@@ -842,7 +853,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
     }
     double pts = 0;
     gfx::Image* picture = nullptr;
-    if (!paused_ || !haveFrame_) picture = fg_.present(frame, fgClock(now), pts);
+    if (!paused_ || !haveFrame_ || !clockStarted_) picture = fg_.present(frame, fgClock(now), pts);
     if (picture) {
         if (!clockStarted_ && !live()) {
             clockStarted_ = true;

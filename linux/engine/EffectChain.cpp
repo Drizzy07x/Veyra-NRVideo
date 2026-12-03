@@ -208,6 +208,9 @@ std::string EffectChain::describe() const { return describeEffects(settings_); }
 bool EffectChain::pass(gfx::ComputePass& p, const char* name)
 {
     if (p.valid() && p.name() == name) return true;
+    // Another kernel for this pass (quality tier, HDR mode): frames already submitted may still
+    // run the old pipeline, so it goes only once the GPU is idle (a settings edit, not per frame).
+    if (p.valid()) context_->waitIdle();
     p.destroy();
     std::string error;
     const std::string path = (std::filesystem::path(shaderDir_) / (std::string(name) + ".spv")).string();

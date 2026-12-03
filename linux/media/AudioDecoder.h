@@ -7,6 +7,10 @@
 
 #include <cstdint>
 #include <string>
+
+extern "C" {
+#include <libavutil/channel_layout.h>
+}
 #include <vector>
 
 struct AVCodecContext;
@@ -44,12 +48,17 @@ public:
 
 private:
     bool convert(AVFrame* frame, AudioChunk& out);
+    // swresample from this input layout/rate/format to float stereo at rate_ (the output's rate,
+    // fixed for the stream); rebuilt when a frame arrives in another layout or rate.
+    bool setupResampler(const AVChannelLayout& layout, int rate, int format);
 
     AVFormatContext* format_ = nullptr;
     AVCodecContext* codec_ = nullptr;
     AVPacket* packet_ = nullptr;
     AVFrame* frame_ = nullptr;
     SwrContext* swr_ = nullptr;
+    AVChannelLayout swrLayout_{};
+    int swrRate_ = 0, swrFormat_ = -1;
     int streamIndex_ = -1;
     double timeBase_ = 0;
     uint32_t rate_ = 0;

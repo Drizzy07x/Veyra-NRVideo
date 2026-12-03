@@ -148,6 +148,7 @@ bool FgPlayback::setMultiplier(uint32_t multiplier, std::string& error)
         }
     }
     reset();
+    forgetShown();
     if (model != model_ && gpu_) {
         gpu_->waitIdle();
         interpolator_.shutdown();
@@ -230,6 +231,13 @@ void FgPlayback::reset()
     for (size_t i = 0; i < outputBusy_.size(); ++i) outputBusy_[i] = int(i) == shownImage_;
     lastSlot_ = -1;
     interpolator_.reset();
+}
+
+void FgPlayback::forgetShown()
+{
+    if (shownImage_ >= 0 && size_t(shownImage_) < outputBusy_.size()) outputBusy_[size_t(shownImage_)] = false;
+    shown_ = nullptr;
+    shownImage_ = -1;
 }
 
 int FgPlayback::takeImage()
@@ -351,8 +359,14 @@ double FgPlayback::requiredDelaySeconds() const
 
 bool FgPlayback::workAsync(const gfx::CommandFrame& frame, double mediaNow, double delay)
 {
-    // Results of runs that completed: into their pictures, in submission order.
+    // Results of runs that completed: into their pictures, in submission order. The graphics
+    // queue first waits on the async timeline (already reached, so no stall) so that this
+    // frame, submitted after it, sees the compute queue's writes.
     const uint64_t completed = gpu_->asyncCompletedValue();
+    uint64_t newest = 0;
+    for (const auto& j : jobs_)
+        if (j.submitted && j.value <= completed) newest = std::max(newest, j.value);
+    if (newest && !gpu_->waitAsyncOnGraphics(newest)) return false;
     while (!jobs_.empty() && jobs_.front().submitted && jobs_.front().value <= completed) {
         const Job job = jobs_.front();
         jobs_.pop_front();
@@ -409,6 +423,12 @@ void FgPlayback::afterSubmit(double mediaNow)
             !interpolator_.recordJob(compute, it->earlier, it->later, it->t, results_[size_t(result)].buffer) ||
             !gpu_->submitAsync(compute, graphics, value)) {
             log::error(kComponent, "async frame generation submission failed; back to the frame's command buffer");
+            // Runs already submitted still use the network's buffers: wait for them, then drop
+            // the schedule (its jobs are marked started) and anything the lost recording carried
+            // (the constant upload, encoder features).
+            reset();
+            interpolator_.network().forgetUploads();
+            interpolator_.abandon();
             async_ = false;
             return;
         }

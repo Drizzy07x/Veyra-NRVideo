@@ -57,11 +57,14 @@ struct Output {
     AVStream* audio = nullptr;
     bool audioDone = true;
     std::unique_ptr<AVPacket, PacketDel> audioPacket{av_packet_alloc()};
-    bool headerWritten = false;
+    bool headerWritten = false, trailerWritten = false;
 
     ~Output()
     {
         if (format) {
+            // A failure after the header (GPU setup, effects): close the container properly
+            // instead of leaving a header-only file.
+            if (headerWritten && !trailerWritten) av_write_trailer(format);
             if (!(format->oformat->flags & AVFMT_NOFILE)) avio_closep(&format->pb);
             avformat_free_context(format);
         }
@@ -417,7 +420,10 @@ bool runExport(const ExportOptions& options, std::string& error)
     if (ok) ok = encoder.flush(writePacket, error);
     out.pumpAudio(1e18);
     gpu.waitIdle();
-    if (out.headerWritten) av_write_trailer(out.format);
+    if (out.headerWritten && !out.trailerWritten) {
+        av_write_trailer(out.format);
+        out.trailerWritten = true;
+    }
     for (auto& b : readback) gpu.destroyBuffer(b);
     for (gfx::Image* i : {&working, &encoded, &yPlane, &uvPlane, &fgPicture}) gpu.destroyImage(*i);
     interpolator.shutdown();

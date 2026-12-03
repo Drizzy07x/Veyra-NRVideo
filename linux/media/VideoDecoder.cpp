@@ -165,6 +165,8 @@ bool VideoDecoder::open(const std::string& path, std::string& error)
         return false;
     }
     AVStream* stream = format_->streams[streamIndex_];
+    softwareDecoder_ = codec;
+    hwFailures_ = 0;
     // Hardware decode (VA-API): FFmpeg's best decoder for a codec may be a
     // software-only library (libdav1d for AV1), so look for any decoder of the
     // same codec with a VA-API config, and use it only once a VA-API device
@@ -338,6 +340,18 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
             if (r < 0 && r != AVERROR(EAGAIN)) {
                 // Corrupt packet: keep going like the Windows decoder (logged, not fatal).
                 log::warn(kComponent, "send_packet: " + avError(r));
+                // A decoder chosen only for VA-API (FFmpeg's native AV1) cannot decode at all when
+                // the GPU lacks that codec: back to FFmpeg's own decoder from the start.
+                if (frameIndex_ == 0 && decoder_ != softwareDecoder_ && softwareDecoder_ && ++hwFailures_ >= 8) {
+                    log::warn(kComponent, std::format("VA-API {} decode failed; software decode with {}",
+                        decoder_->name, softwareDecoder_->name));
+                    decoder_ = softwareDecoder_;
+                    av_buffer_unref(&hwDevice_);
+                    info_.hwaccel.clear();
+                    if (!reopenCodec()) return Result::Error;
+                    av_seek_frame(format_, streamIndex_, 0, AVSEEK_FLAG_BACKWARD);
+                    havePts_ = false;
+                }
             }
             break;
         }
@@ -373,6 +387,16 @@ bool VideoDecoder::normalize(AVFrame* decoded, DecodedFrame& out)
     if (!sws_) {
         log::error(kComponent, std::format("no swscale path from {}", d ? d->name : "?"));
         return false;
+    }
+    {
+        // Keep the levels: a full-range source (yuvj422p from MJPEG) would otherwise be squeezed
+        // to limited range while out.color still says full (washed-out picture).
+        int* srcTable = nullptr;
+        int* dstTable = nullptr;
+        int srcRange = 0, dstRange = 0, brightness = 0, contrast = 0, saturation = 0;
+        if (sws_getColorspaceDetails(sws_, &srcTable, &srcRange, &dstTable, &dstRange, &brightness, &contrast, &saturation) >= 0 &&
+            dstRange != srcRange)
+            sws_setColorspaceDetails(sws_, srcTable, srcRange, dstTable, srcRange, brightness, contrast, saturation);
     }
     FramePtr converted(av_frame_alloc());
     converted->format = target;

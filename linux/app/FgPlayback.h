@@ -65,6 +65,8 @@ public:
 
     // Seek / new stream / loop wrap / size change: drop the schedule and start new pairs.
     void reset();
+    // New input or frame generation switched: the shown picture must not be redrawn any more.
+    void forgetShown();
 
     // Producer: room for another source picture ahead of the shown one?
     bool wantsSource(bool live = false) const;

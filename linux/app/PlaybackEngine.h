@@ -68,6 +68,7 @@ public:
     bool handleKey(int key); // keyboard shortcuts; false if unhandled
     void setPaused(bool paused);
     bool paused() const { return paused_; }
+    bool ended() const { return ended_; }   // reached the end (no loop): nothing is playing
     void seekTo(double seconds);
     void setVolume(float volume); // 0..1.5
     float volume() const { return options_.volume; }

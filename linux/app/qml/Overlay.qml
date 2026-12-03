@@ -321,7 +321,7 @@ Item {
                 Text { text: veyra.mediaInfo; color: root.t2; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
                 Text { text: veyra.stats; color: root.t3; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
                 Text {
-                    text: qsTr("Recordings (R) go to %1.").arg(veyra.recordingDirectory) + "\n" + qsTr("Not on Linux yet: AI denoise / super resolution (NVIDIA, AMD, Intel), frame generation, HDR output.")
+                    text: qsTr("Recordings (R) go to %1.").arg(veyra.recordingDirectory) + "\n" + qsTr("Not on Linux yet: AI denoise / super resolution (NVIDIA, AMD, Intel), HDR output.")
                     color: root.t3; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true; Layout.topMargin: 6
                 }
             }
@@ -487,6 +487,9 @@ Item {
     }
 
     component ThemeSlider: Slider {
+        // Clicks must not take keyboard focus: the shortcuts (Space, arrows, Tab) belong to
+        // the window, and a focused button would eat Space as another click.
+        focusPolicy: Qt.NoFocus
         id: ts
         implicitHeight: 22
         background: Rectangle {
@@ -503,6 +506,9 @@ Item {
     }
 
     component ThemeSwitch: Switch {
+        // Clicks must not take keyboard focus: the shortcuts (Space, arrows, Tab) belong to
+        // the window, and a focused button would eat Space as another click.
+        focusPolicy: Qt.NoFocus
         id: sw
         indicator: Rectangle {
             implicitWidth: 38; implicitHeight: 20; radius: 10
@@ -520,6 +526,9 @@ Item {
     }
 
     component FlatButton: Button {
+        // Clicks must not take keyboard focus: the shortcuts (Space, arrows, Tab) belong to
+        // the window, and a focused button would eat Space as another click.
+        focusPolicy: Qt.NoFocus
         id: fb
         property bool active: false
         contentItem: Text {
@@ -534,6 +543,9 @@ Item {
     }
 
     component AccentButton: Button {
+        // Clicks must not take keyboard focus: the shortcuts (Space, arrows, Tab) belong to
+        // the window, and a focused button would eat Space as another click.
+        focusPolicy: Qt.NoFocus
         id: ab
         contentItem: Text {
             text: ab.text; color: root.accentInk; font.pixelSize: 14; font.weight: Font.DemiBold
@@ -543,6 +555,9 @@ Item {
     }
 
     component IconButton: Button {
+        // Clicks must not take keyboard focus: the shortcuts (Space, arrows, Tab) belong to
+        // the window, and a focused button would eat Space as another click.
+        focusPolicy: Qt.NoFocus
         id: ib
         property string glyph
         contentItem: Text {

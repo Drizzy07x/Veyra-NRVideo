@@ -40,6 +40,7 @@ struct EffectSettings {
         if (auto e = beauty.validate(); !e.empty()) return e;
         if (auto e = beautyDetection.validate(); !e.empty()) return e;
         if (antiAlias.usesDlaa()) return "DLAA needs NVIDIA NGX, not available on Linux";
+        if (upscaler != Upscaler::Bilinear && upscaler != Upscaler::Nis) return "invalid upscaler";
         if (!(nisSharpness >= 0.0f && nisSharpness <= 1.0f)) return "NIS sharpness out of range";
         return {};
     }

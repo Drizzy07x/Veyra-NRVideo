@@ -77,6 +77,8 @@ private:
     AVFormatContext* format_ = nullptr;
     AVCodecContext* codec_ = nullptr;
     const AVCodec* decoder_ = nullptr;
+    const AVCodec* softwareDecoder_ = nullptr; // FFmpeg's own choice, before any VA-API switch
+    uint32_t hwFailures_ = 0;
     AVBufferRef* hwDevice_ = nullptr; // our reference, for a re-opened context
     AVPacket* packet_ = nullptr;
     SwsContext* sws_ = nullptr;
