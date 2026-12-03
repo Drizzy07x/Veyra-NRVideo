@@ -50,6 +50,12 @@ constexpr uint32_t kNoStorage = std::numeric_limits<uint32_t>::max();
 template <typename F> void forEachRead(const PlanStep& s, F&& fn)
 {
     for (const auto& p : s.source.parts) fn(p);
+    if (s.hasWarp) {
+        for (const auto& p : s.warpSource.parts) fn(p);
+        fn(s.warpFlow);
+    }
+    if (s.hasUpsample)
+        for (const auto& p : s.upSource.parts) fn(p);
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -61,6 +67,12 @@ template <typename F> void forEachRead(const PlanStep& s, F&& fn)
 template <typename F> void forEachView(PlanStep& s, F&& fn)
 {
     for (auto& p : s.source.parts) fn(p);
+    if (s.hasWarp) {
+        for (auto& p : s.warpSource.parts) fn(p);
+        fn(s.warpFlow);
+    }
+    if (s.hasUpsample)
+        for (auto& p : s.upSource.parts) fn(p);
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
@@ -278,6 +290,8 @@ private:
     bool planConv(size_t index, std::string& error);
     bool planNode(size_t index, std::string& error);
     void eliminateDeadSteps();
+    void foldWarps();
+    void foldUpsamples();
     bool allocate(std::string& error);
 
     const OnnxModel& model_;
@@ -725,6 +739,128 @@ bool Planner::planNode(size_t index, std::string& error)
     return false;
 }
 
+// A flow-grid GridSample whose output only downscaling Resize steps read (through channel
+// parts with the batch fixed) is not run: those Resize steps sample the warp themselves at
+// the points they need, instead of reading a full-resolution warped copy.
+void Planner::foldWarps()
+{
+    std::vector<bool> drop(plan_.steps.size(), false);
+    for (size_t i = 0; i < plan_.steps.size(); ++i) {
+        const PlanStep& g = plan_.steps[i];
+        if (g.op != StepOp::GridSample || !g.flowGrid || g.out.space != Space::Arena || g.source.parts.size() > 4) continue;
+        const uint32_t storage = g.out.storage;
+        std::vector<size_t> readers;
+        bool foldable = true;
+        for (size_t j = 0; j < plan_.steps.size() && foldable; ++j) {
+            if (j == i || drop[j]) continue;
+            const PlanStep& r = plan_.steps[j];
+            bool reads = false;
+            forEachRead(r, [&](const TensorView& v) { reads = reads || (v.space == Space::Arena && v.storage == storage); });
+            if (r.out.space == Space::Arena && r.out.storage == storage) foldable = false;   // another writer
+            if (!reads) continue;
+            if (j < i || r.op != StepOp::Resize || r.hasWarp || r.alignCorners || r.scaleX >= 1.0f || r.scaleY >= 1.0f) { foldable = false; break; }
+            for (const auto& p : r.source.parts)
+                if (p.space == Space::Arena && p.storage == storage && p.dims[0] != 1) foldable = false;
+            readers.push_back(j);
+        }
+        if (!foldable || readers.empty()) continue;
+        const int64_t plane = g.out.dims[2] * g.out.dims[3], batch = g.out.dims[1] * plane;
+        for (const size_t j : readers) {
+            PlanStep& r = plan_.steps[j];
+            for (auto& p : r.source.parts) {
+                if (p.space != Space::Arena || p.storage != storage) continue;
+                const int64_t rel = int64_t(p.offset) - int64_t(g.out.offset);
+                const int64_t n = rel / batch, c = (rel % batch) / plane;
+                p.space = Space::Warp;
+                p.storage = 0;
+                p.offset = uint64_t(n << 16 | c);
+            }
+            r.hasWarp = true;
+            r.warpSource = g.source;
+            r.warpFlow = g.in[1];
+            r.warpScaleX = g.scaleX;
+            r.warpScaleY = g.scaleY;
+            r.warpAlign = g.alignCorners;
+            r.warpBorder = g.border;
+        }
+        drop[i] = true;
+    }
+    std::vector<PlanStep> kept;
+    for (size_t i = 0; i < plan_.steps.size(); ++i)
+        if (!drop[i]) kept.push_back(std::move(plan_.steps[i]));
+    plan_.steps = std::move(kept);
+}
+
+// An upsampling Resize (a flow block's output brought to full resolution) whose channels
+// from `keep` on are only read by downscaling Resize steps: it writes channels [0, keep)
+// only (the flow, which element-wise steps need at full resolution), and the downscaling
+// steps sample the other channels from the low-resolution source themselves.
+void Planner::foldUpsamples()
+{
+    for (size_t i = 0; i < plan_.steps.size(); ++i) {
+        PlanStep& u = plan_.steps[i];
+        if (u.op != StepOp::Resize || u.hasWarp || u.alignCorners || u.scaleX <= 1.0f || u.scaleY <= 1.0f || u.out.space != Space::Arena ||
+            u.out.dims[0] != 1 || u.source.parts.size() > 4)
+            continue;
+        const uint32_t storage = u.out.storage;
+        const int64_t plane = u.out.dims[2] * u.out.dims[3], channels = u.out.dims[1];
+        int64_t keep = 0;   // channels other steps read: [0, keep)
+        std::vector<size_t> lazy;
+        bool foldable = true;
+        for (size_t j = 0; j < plan_.steps.size() && foldable; ++j) {
+            if (j == i) continue;
+            const PlanStep& r = plan_.steps[j];
+            if (r.out.space == Space::Arena && r.out.storage == storage) { foldable = false; break; }
+            const bool downscale = r.op == StepOp::Resize && !r.alignCorners && r.scaleX < 1.0f && r.scaleY < 1.0f && !r.hasUpsample;
+            bool any = false;
+            forEachRead(r, [&](const TensorView& v) {
+                if (v.space != Space::Arena || v.storage != storage) return;
+                any = true;
+                const int64_t c0 = int64_t(v.offset - u.out.offset) / plane;
+                bool viaPart = false;
+                for (const auto& p : r.source.parts) viaPart = viaPart || (&p == &v);
+                if (!(downscale && viaPart)) keep = std::max(keep, c0 + v.dims[1]);
+            });
+            if (any && j < i) foldable = false;
+            if (any && downscale) lazy.push_back(j);
+        }
+        if (!foldable || lazy.empty() || keep >= channels) continue;
+        // Readers below `keep` stay on the written tensor; parts from `keep` on are computed on read.
+        bool used = false;
+        for (const size_t j : lazy) {
+            PlanStep& r = plan_.steps[j];
+            Operand rebuilt;
+            std::copy(r.source.dims, r.source.dims + 4, rebuilt.dims);
+            for (const auto& p : r.source.parts) {
+                if (p.space != Space::Arena || p.storage != storage) { rebuilt.parts.push_back(p); continue; }
+                const int64_t c0 = int64_t(p.offset - u.out.offset) / plane;
+                if (c0 + p.dims[1] <= keep) { rebuilt.parts.push_back(p); continue; }
+                if (c0 < keep) { foldable = false; break; }
+                TensorView v = p;
+                v.space = Space::Upsample;
+                v.storage = 0;
+                v.offset = uint64_t(c0);
+                rebuilt.parts.push_back(v);
+                used = true;
+            }
+            if (!foldable) break;
+            r.source = rebuilt;
+            r.hasUpsample = true;
+            r.upSource = u.source;
+            r.upScaleX = u.scaleX;
+            r.upScaleY = u.scaleY;
+        }
+        if (!foldable || !used) continue;   // (a partial rewrite cannot happen: c0 < keep stops before any change in practice)
+        if (keep == 0) {
+            u.out.dims[1] = 0;   // nothing else reads it: drop the step below
+        } else {
+            u.source = channelSlice(u.source, 0, keep);
+            u.out.dims[1] = keep;
+        }
+    }
+    std::erase_if(plan_.steps, [](const PlanStep& s) { return s.op == StepOp::Resize && s.out.dims[1] == 0; });
+}
+
 void Planner::eliminateDeadSteps()
 {
     std::set<uint32_t> live;
@@ -959,6 +1095,8 @@ bool Planner::run(uint32_t height, uint32_t width, std::string& error)
         emit(s);
     }
     eliminateDeadSteps();
+    foldWarps();
+    foldUpsamples();
     if (!allocate(error)) return false;
 
     plan_.summary = std::format("{}x{}: {} steps, fp16 arena {:.1f} MB, constants {:.1f} MB, {:.2f} GMAC",

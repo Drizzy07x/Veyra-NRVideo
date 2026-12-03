@@ -60,6 +60,10 @@ struct ResizeConstants {
     Segments seg;
     uint32_t inDims[4];
     uint32_t outOffset, outSpace, outH, outW, scaleY, scaleX, alignCorners, groupsX, total, segments, pad0, pad1;
+    uint32_t warpInfo[4][4], warpStrides[4][4], warpDims[4], flowStrides[4];
+    uint32_t flowOffset, flowSpace, warpAlign, warpBorder, warpScaleX, warpScaleY, pad2, pad3;
+    uint32_t upInfo[4][4], upStrides[4][4], upDims[4];
+    uint32_t upScaleX, upScaleY, pad4, pad5;
 };
 struct GridConstants {
     Segments seg;
@@ -391,6 +395,29 @@ struct RifeNet::Impl {
             c.alignCorners = s.alignCorners ? 1 : 0;
             c.total = uint32_t(s.out.count());
             c.segments = uint32_t(s.source.parts.size());
+            if (s.hasWarp) {
+                Segments w{};
+                fillSegments(w, s.warpSource);
+                for (int k = 0; k < 4; ++k)
+                    for (int q = 0; q < 4; ++q) { c.warpInfo[k][q] = w.info[k][q]; c.warpStrides[k][q] = w.strides[k][q]; }
+                put4(c.warpDims, s.warpSource.dims);
+                put4(c.flowStrides, s.warpFlow.strides);
+                c.flowOffset = uint32_t(s.warpFlow.offset);
+                c.flowSpace = uint32_t(s.warpFlow.space);
+                c.warpAlign = s.warpAlign ? 1 : 0;
+                c.warpBorder = s.warpBorder ? 1 : 0;
+                c.warpScaleX = bits(s.warpScaleX);
+                c.warpScaleY = bits(s.warpScaleY);
+            }
+            if (s.hasUpsample) {
+                Segments u{};
+                fillSegments(u, s.upSource);
+                for (int k = 0; k < 4; ++k)
+                    for (int q = 0; q < 4; ++q) { c.upInfo[k][q] = u.info[k][q]; c.upStrides[k][q] = u.strides[k][q]; }
+                put4(c.upDims, s.upSource.dims);
+                c.upScaleX = bits(s.upScaleX);
+                c.upScaleY = bits(s.upScaleY);
+            }
             return resize.dispatch(frame, r, &c, sizeof(c), (c.outW + 63) / 64, (c.outH + 3) / 4, uint32_t(s.out.dims[0]));
         }
         case StepOp::GridSample: {

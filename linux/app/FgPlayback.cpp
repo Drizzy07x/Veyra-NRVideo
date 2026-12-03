@@ -4,6 +4,7 @@
 #include "common/Log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <numeric>
 
@@ -202,11 +203,15 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
     const double gap = pts - lastPts_;
     // Pairs farther apart than half a second (a jump the player did not flag) are not interpolated.
     if (lastSlot_ >= 0 && gap > 1e-4 && gap < 0.5) {
-        for (uint32_t j = 1; j < multiplier_; ++j) {
+        // At most one picture per display refresh: pictures the display cannot show are not
+        // computed (30 fps at 3X on 60 Hz: the middle one only; 60 fps on 60 Hz: none).
+        const uint32_t fit = uint32_t(std::clamp(std::floor(gap * 1000.0 / refreshMs_ + 0.25), 1.0, double(multiplier_)));
+        effective_ = fit;
+        for (uint32_t j = 1; j < fit; ++j) {
             const int image = takeImage();
             if (image < 0) break;
             Entry e;
-            e.time = lastPts_ + gap * double(j) / double(multiplier_);
+            e.time = lastPts_ + gap * double(j) / double(fit);
             e.real = false;
             e.image = image;
             e.ready = false;
@@ -214,7 +219,7 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
             Job job;
             job.earlier = lastSlot_;
             job.later = slot;
-            job.t = float(j) / float(multiplier_);
+            job.t = float(j) / float(fit);
             job.image = image;
             job.entry = e.id;
             entries_.push_back(e);

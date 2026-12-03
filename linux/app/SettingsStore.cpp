@@ -100,4 +100,22 @@ void saveEffectSettings(const engine::EffectSettings& s)
     q.setValue("upscale/nisSharpness", s.nisSharpness);
 }
 
+FgSettings loadFgSettings()
+{
+    QSettings q = store();
+    FgSettings s;
+    const uint32_t m = q.value("fg/multiplier", 1).toUInt();
+    const float scale = q.value("fg/scale", 0.0).toFloat();
+    s.multiplier = m == 2 || m == 3 ? m : 1;
+    s.scale = scale == 1.0f || scale == 0.5f || scale == 0.25f ? scale : 0.0f;
+    return s;
+}
+
+void saveFgSettings(const FgSettings& s)
+{
+    QSettings q = store();
+    q.setValue("fg/multiplier", s.multiplier);
+    q.setValue("fg/scale", double(s.scale));
+}
+
 } // namespace veyra::lnx::app

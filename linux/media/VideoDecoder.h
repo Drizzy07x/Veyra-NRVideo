@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <chrono>
 #include <string>
 
 struct AVBufferRef;
@@ -34,6 +35,7 @@ struct DecodedFrame {
     uint64_t index = 0;
     pipeline::ColorDescription color;
     bool discontinuity = false; // first frame after a loop wrap: the player re-anchors its clock
+    std::chrono::steady_clock::time_point arrival{}; // when the decode thread queued it (live sources)
 };
 
 struct StreamInfo {

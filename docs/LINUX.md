@@ -129,32 +129,46 @@ the graph's resize and flow factors are rewritten and the last block gets the
 resizes the export left out. Export defaults to 1; playback uses 0.5 above 720
 picture lines. The network input becomes a multiple of 64 / scale.
 
-**Playback** (`--fg 2|3`, G cycles off/2X/3X): source pictures go through the
-effects up to three frames ahead of their time; each RIFE run is spread over
-several display refreshes (budget: refresh interval minus 2.5 ms, against
-per-step GPU times measured on the first run) because one run costs more than
-a refresh and shares the queue with Qt Quick. A picture that cannot be ready
-in time is not computed, one that is not ready when the next is due is
-skipped (the stats line counts them); source frames never wait. Live sources
-(capture) are not interpolated: the pictures between A and B need B, and a
-live source has no frame ahead of the shown one.
+**Playback** (Effects panel -> Frame generation, `--fg 2|3`, G cycles
+off/2X/3X; the choice and the flow resolution are stored in
+veyra-linux.conf): source pictures go through the effects up to three frames
+ahead of their time; each RIFE run is spread over several display refreshes
+(budget: refresh interval minus 2.5 ms, calibrated continuously against GPU
+timestamps) because one run costs more than a refresh and shares the queue
+with Qt Quick. A picture that cannot be ready in time is not computed, one that
+is not ready when the next is due is skipped (the panel status counts them);
+source frames never wait. At most one picture per display refresh is
+generated: 30 fps at 3X on 60 Hz computes the middle picture only, 60 fps on
+60 Hz none (the status shows the effective multiplier).
+
+**Live capture**: a live source has no frame ahead of the shown one, so frame
+generation shows it on a delayed timeline: a picture's time is its arrival,
+and the display follows the arrival clock minus two frame intervals (at
+least 20 ms, at most 100 ms), so the picture after the shown one exists
+before the pictures between them are due. That delay is added latency; the
+panel status shows it. `VEYRA_SIMULATE_LIVE=1` plays a file as a live source
+(frames released at their time) for tests without a capture device.
 
 Cost on an RX 7700 (RADV), rife_v4.26 per picture, GPU busy (runs back to
-back; an idle GPU lowers its clocks and measures 20-30% slower): 14.6 ms at
-1920x1088 with scale 1, 9.6 ms at 1920x1152 with scale 0.5, 8.9 ms for the
-next pair of a sequence and 8.1 ms for another timestep of the same pair
-(the feature encoder runs once per picture, see below). In a headless KWin
-at 60 Hz a 1080p 30 fps file shows a new picture every refresh at 2X and 3X
-(scale 0.5). Quality on the known-answer clip below: 42.2 dB at scale 1,
-41.4 dB at 0.5, 39.8 dB at 0.25 (blending 31.6 dB).
+back; an idle GPU lowers its clocks and measures 20-30% slower): 13.9 ms at
+1920x1088 with scale 1, 8.5 ms at 1920x1152 with scale 0.5, 7.8 ms for the
+next pair of a sequence and 7.0 ms for another timestep of the same pair.
+In a headless KWin at 60 Hz a 1080p 30 fps file (and the same file as a
+simulated live source) shows a new picture every refresh at 2X and 3X
+(scale 0.5). 1080p60 at 2X needs a 120 Hz or faster display; at 120 Hz each
+pair has about 11.7 ms of budget for 7.8 ms of network (not measured on a
+real display here). Quality on the known-answer clip below: 42.2 dB at
+scale 1, 41.4 dB at 0.5, 39.8 dB at 0.25 (blending 31.6 dB).
 
 Kernels and fusions that got there (same session, rife_v4.26, scale 1):
 2 or 4 output pixels per thread in the 3x3 convolutions (15.8 -> 10.3 ms of
 convolution), element-wise and resize kernels without per-element index
 division (3.1 + 3.9 -> 1.7 + 1.1 ms), sub-pixel deconvolution for the
 deep low-resolution layers, grid sample by operand part, the flow
-accumulation (Mul -> Add -> Mul) as one step with two outputs, and
-encoder reuse: the planner tags the steps whose batch n depends only on
+accumulation (Mul -> Add -> Mul) as one step with two outputs, the
+per-block warps and the upsampled mask/features folded into the next
+block's downscaling resize (sampled where it reads them instead of written
+at full resolution), and encoder reuse: the planner tags the steps whose batch n depends only on
 picture n; for the next pair of a sequence the later picture's features
 move to batch 0 and only the new picture is encoded, for another timestep
 of the same pair nothing is (`--selftest` checks both are bit-identical to
@@ -178,8 +192,7 @@ pair.
 | --- | --- |
 | NVIDIA NGX (DLSS SR/RR, RTX Video, DLSS-G) | Windows D3D12 runtime; NVIDIA ships no RTX Video for Linux. Not testable here (AMD GPU). |
 | AMD AI denoise (ZLUDA + NGX worker), AMF video SR, XeSS SR/FG, FSR FG, VFG | Windows-only DLLs/APIs. Frame generation on Linux is RIFE on Vulkan (above). |
-| Frame generation for live capture | Needs the network well under one frame time (1080p60 2X: < 8 ms per picture besides everything else; now 8.9 ms at scale 0.5) and one frame of added latency. |
-| HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames from game/console capture; Linux generates frames for files only. |
+| HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames from game/console capture; not ported yet. |
 | HDR output | Qt Quick can request an HDR swapchain (`QSG_RHI_HDR`), but the monitor here reports "HDR: incapable", so it cannot be verified; HDR sources are tone-mapped to SDR. |
 | Live translation | Needs sherpa-onnx for Linux and its models (downloads) plus an audio tap; the UI side is Qt. |
 | Moonlight, PS5 Remote Play (Chiaki), Xbox streaming | Network sources that need the user's host/console to test; not started. |

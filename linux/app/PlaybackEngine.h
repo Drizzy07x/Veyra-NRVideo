@@ -91,6 +91,11 @@ public:
     // Frame generation (RIFE) for file playback: 1 = off, 2 or 3. Live sources keep 1.
     bool setFrameGeneration(uint32_t multiplier, std::string& error);
     uint32_t frameGeneration() const { return fg_.multiplier(); }
+    // RIFE flow scale for playback: 0 = automatic (0.5 above 720 lines), 1, 0.5, 0.25.
+    void setFrameGenerationScale(float scale);
+    float frameGenerationScale() const { return options_.fgScale; }
+    // One line for the panel: model, scale and rate, or why it is off.
+    std::string frameGenerationStatus() const;
     // Display refresh rate: sizes the per-frame GPU budget of frame generation.
     void setRefreshRate(double hz);
 
@@ -128,7 +133,13 @@ public:
     double frameAspect() const { return frameAspect_; }
 
 private:
-    bool fgActive() const { return fg_.enabled() && gpu_ && !decoder_.info().live; }
+    bool fgActive() const { return fg_.enabled() && gpu_; }
+    // Live source: a capture device, or a file played as one (VEYRA_SIMULATE_LIVE=1, tests:
+    // frames released at their time, no audio, no seek).
+    bool live() const { return decoder_.info().live || simulateLive_; }
+    // Frame generation clock: media time for files; for live sources the arrival time of the
+    // pictures shifted back by the live delay (the picture after the shown one must exist).
+    double fgClock(Clock::time_point now);
     void recordFrameGeneration(const gfx::CommandFrame& frame, gfx::Image& display);
     bool ingestPending(const gfx::CommandFrame& frame, Clock::time_point now, double& pts, bool& discontinuity);
     void blitToDisplay(const gfx::CommandFrame& frame, gfx::Image& source, gfx::Image& display);
@@ -200,6 +211,10 @@ private:
     FgPlayback fg_;
     bool fgNeedsRecord_ = false;
     uint64_t fgGeneratedSeen_ = 0, fgLateSeen_ = 0;
+    std::string fgRate_, fgNotice_;   // panel status
+    bool simulateLive_ = false;
+    // Live frame generation: arrival times (seconds since started_), their interval, the delay.
+    double lastArrival_ = -1, arrivalInterval_ = 1.0 / 60.0, liveDelay_ = 2.0 / 60.0;
 
     // Stats (once per second).
     uint64_t shown_ = 0, dropped_ = 0, presents_ = 0;
