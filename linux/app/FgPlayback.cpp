@@ -102,7 +102,7 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
 {
     const float scale = scale_ > 0 ? scale_ : height > 720 ? 0.5f : 1.0f;
     if (interpolator_.ready() && interpolator_.width() == width && interpolator_.height() == height && interpolator_.scale() == scale &&
-        outputs_.size() >= kAhead * (multiplier_ - 1) + 2)
+        outputs_.size() >= (kAhead + 1) * (multiplier_ - 1) + 2)
         return true;
     reset();
     gpu_->waitIdle();
@@ -117,8 +117,8 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
     config.height = height;
     config.scale = scale;
     if (!interpolator_.initialize(*gpu_, shaderDir_, config, error)) return false;
-    // In-between pictures of kAhead pairs, plus the shown one, plus one being written.
-    outputs_.assign(kAhead * (multiplier_ - 1) + 2, gfx::Image{});
+    // In-between pictures of kAhead + 1 pairs (live), plus the shown one, plus one being written.
+    outputs_.assign((kAhead + 1) * (multiplier_ - 1) + 2, gfx::Image{});
     outputBusy_.assign(outputs_.size(), false);
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     for (auto& image : outputs_)
@@ -164,6 +164,14 @@ void FgPlayback::releaseImage(int index)
     if (index >= 0 && index != shownImage_ && size_t(index) < outputBusy_.size()) outputBusy_[size_t(index)] = false;
 }
 
+double FgPlayback::pictureWallMs() const
+{
+    if (!measured_) return 0.0;
+    double total = 0;
+    for (size_t i = 0; i < stepMs_.size(); ++i) total += stepCost(i);
+    return total * (refreshMs_ / budgetMs_);
+}
+
 double FgPlayback::stepCost(size_t step) const { return (step < stepMs_.size() ? stepMs_[step] : 0.3) * factor_; }
 
 void FgPlayback::setRefresh(double hz, double reserveMs)
@@ -183,12 +191,14 @@ void FgPlayback::dropEntry(uint64_t id)
         }
 }
 
-bool FgPlayback::wantsSource() const
+bool FgPlayback::wantsSource(bool live) const
 {
     if (!enabled()) return false;
     uint32_t ahead = 0;
     for (const auto& e : entries_) ahead += e.real ? 1 : 0;
-    return ahead < kAhead;
+    // Live: the display delay already bounds how many pictures wait; one more than a file keeps
+    // a frame that arrives early from waiting in the queue (it would then be late).
+    return ahead < (live ? kAhead + 1 : kAhead);
 }
 
 bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& picture, double pts, bool discontinuity, std::string& error)
@@ -263,10 +273,18 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
                 for (const auto& e : entries_)
                     if (e.id == job.entry) due = e.time;
                 if (mediaNow + wallSeconds > due) {
+                    // Rejected jobs give no timings, so an estimate taken while the GPU was idle and
+                    // clocked down would never be corrected (nothing runs, the clocks stay down):
+                    // lower it a little on every rejection until a job fits and is measured again.
+                    if (due > mediaNow) factor_ = std::max(0.3, factor_ * 0.95);
+                    if (++rejectStreak_ == 30)
+                        log::warn(kComponent, std::format("pictures rejected as late: {:.1f} ms needed, {:.1f} ms left",
+                            wallSeconds * 1000.0, (due - mediaNow) * 1000.0));
                     dropEntry(job.entry);
                     jobs_.pop_front();
                     continue;
                 }
+                rejectStreak_ = 0;
             }
             if (!interpolator_.beginGenerate(frame, job.earlier, job.later, job.t)) return false;
             job.started = true;
