@@ -36,6 +36,8 @@ struct DecodedFrame {
     pipeline::ColorDescription color;
     bool discontinuity = false; // first frame after a loop wrap: the player re-anchors its clock
     std::chrono::steady_clock::time_point arrival{}; // when the decode thread queued it (live sources)
+    std::chrono::steady_clock::time_point dequeued{}; // capture devices: when the driver handed the buffer over
+    std::chrono::steady_clock::time_point captured{}; // capture devices: the driver's buffer timestamp (monotonic)
 };
 
 struct StreamInfo {

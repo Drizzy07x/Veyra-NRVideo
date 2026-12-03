@@ -142,12 +142,38 @@ generated: 30 fps at 3X on 60 Hz computes the middle picture only, 60 fps on
 60 Hz none (the status shows the effective multiplier).
 
 **Live capture**: a live source has no frame ahead of the shown one, so frame
-generation shows it on a delayed timeline: a picture's time is its arrival,
-and the display follows the arrival clock minus two frame intervals (at
-least 20 ms, at most 100 ms), so the picture after the shown one exists
-before the pictures between them are due. That delay is added latency; the
-panel status shows it. `VEYRA_SIMULATE_LIVE=1` plays a file as a live source
-(frames released at their time) for tests without a capture device.
+generation shows it on a delayed timeline: a picture's time is the driver's
+capture timestamp (shifted to the arrival clock), and the display follows
+that clock minus a delay: half a frame interval (the in-between picture is
+due before the newer source) plus the network's time spread over refreshes
+plus one refresh of margin (at least 1.25 intervals, at most 100 ms). That
+delay is added latency; the panel status shows it, and the log prints a
+`live latency` line every second (driver timestamp -> dequeued -> queued ->
+recorded, plus the display delay). Frames whose successor is already due are
+dropped before frame generation, so a backlog never builds up.
+`VEYRA_SIMULATE_LIVE=1` plays a file as a live source (frames released at
+their time) for tests without a capture device; `VEYRA_REFRESH_HZ` overrides
+the detected refresh rate (a headless KWin only draws at 60 Hz).
+
+Measured with a USB3 capture card (1080p60 YUYV) on a 120 Hz display, RX 7700,
+rife_v4.26 at scale 0.5: 60 in-between pictures per second with no late ones,
+display delay 29 ms. About 16 ms between the driver's frame-start timestamp
+and the dequeue is the USB transfer of one frame (MJPEG measured 19 ms, so
+YUYV stays the default); YUYV becomes NV12 in one pass in the capture reader
+(about 0.8 ms). With the GPU in its default power profile the RX 7700 runs
+this load at 1.5-1.8 GHz and the network takes 10-11 ms instead of 8.5 ms,
+enough to fall behind in motion; `power_dpm_force_performance_level=high`
+keeps it at full clock.
+
+`VEYRA_FG_ASYNC=1` runs the network whole on an async compute queue (a
+compute-only queue family, buffers shared by both families) instead of in
+slices inside Qt Quick's frames; results are picked up by the next frame
+after they complete. It is opt-in until measured on a >60 Hz display (at
+60 Hz it needs a longer delay than the slices).
+
+While something plays, Veyra holds an org.freedesktop.ScreenSaver inhibition:
+capture gameplay gives the desktop no input, which would otherwise blank the
+screen.
 
 Cost on an RX 7700 (RADV), rife_v4.26 per picture, GPU busy (runs back to
 back; an idle GPU lowers its clocks and measures 20-30% slower): 13.9 ms at

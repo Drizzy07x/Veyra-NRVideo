@@ -495,7 +495,8 @@ struct RifeNet::Impl {
             memoryBarrier(cmd);
             if (timing) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, queries, uint32_t(i + 1));
         }
-        profiled = timing;
+        // A later run without timestamps must not hide the profiled one before it is read.
+        if (timing) profiled = true;
         return true;
     }
 

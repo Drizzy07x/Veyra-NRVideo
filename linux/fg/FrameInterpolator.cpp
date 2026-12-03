@@ -164,6 +164,24 @@ bool FrameInterpolator::finishGenerate(const gfx::CommandFrame& frame, int later
     return unpack(frame, net_.outputBuffer(), later, kFlagsStride * VkDeviceSize(later), output);
 }
 
+bool FrameInterpolator::recordJob(const gfx::CommandFrame& computeFrame, int earlier, int later, float t, VkBuffer result)
+{
+    if (!beginGenerate(computeFrame, earlier, later, t) || !net_.record(computeFrame)) return false;
+    const VkBufferCopy copy{0, 0, outputBytes()};
+    vkCmdCopyBuffer(computeFrame.cmd, net_.outputBuffer(), result, 1, &copy);
+    featureEarlier_ = pendingEarlier_;
+    featureLater_ = pendingLater_;
+    featuresValid_ = true;
+    return true;
+}
+
+bool FrameInterpolator::finishFrom(const gfx::CommandFrame& frame, int later, VkBuffer result, gfx::Image& output)
+{
+    if (!ready() || later < 0 || later >= int(kSlots)) return false;
+    bufferBarrier(frame.cmd);
+    return unpack(frame, result, later, kFlagsStride * VkDeviceSize(later), output);
+}
+
 bool FrameInterpolator::slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output)
 {
     if (!ready() || slot < 0 || slot >= int(kSlots)) return false;

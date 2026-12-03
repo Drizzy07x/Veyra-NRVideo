@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <numeric>
 
@@ -24,6 +25,11 @@ bool FgPlayback::create(gfx::VulkanContext& gpu, const std::string& shaderDir)
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(gpu.physicalDevice(), &props);
     timestampNs_ = props.limits.timestampPeriod;
+    // Opt-in until measured on a >60 Hz display: results are picked up one frame after they
+    // complete, which at 60 Hz costs more delay than the in-frame slices.
+    const char* env = std::getenv("VEYRA_FG_ASYNC");
+    async_ = gpu.hasAsyncCompute() && env && env[0] == '1';
+    log::info(kComponent, async_ ? "network on the async compute queue" : "network in the frame's command buffer");
     return true;
 }
 
@@ -65,6 +71,9 @@ void FgPlayback::destroy()
     for (auto& image : outputs_) gpu_->destroyImage(image);
     outputs_.clear();
     outputBusy_.clear();
+    for (auto& b : results_) gpu_->destroyBuffer(b);
+    results_.clear();
+    resultState_.clear();
     gpu_->destroyImage(realPicture_);
     shown_ = nullptr;
     shownImage_ = -1;
@@ -130,6 +139,17 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
         error = "frame generation images";
         return false;
     }
+    for (auto& b : results_) gpu_->destroyBuffer(b);
+    results_.assign(async_ ? kResults : 0, gfx::Buffer{});
+    resultState_.assign(results_.size(), 0);
+    for (auto& b : results_)
+        if (!gpu_->createBuffer(interpolator_.outputBytes(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                false, b, "fg-result")) {
+            error = "frame generation buffers";
+            return false;
+        }
+    needKnown_ = false;
+    lagMs_ = 0;
     // Until the first run is measured: the plan's work, scaled to about 26 ms for
     // 46 GMAC + 240 MB of fp16 traffic (rife_v4.26 at 1920x1088, RX 7700).
     const auto& steps = interpolator_.network().plan().steps;
@@ -140,8 +160,19 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
     return true;
 }
 
+void FgPlayback::waitAsyncJobs()
+{
+    uint64_t last = 0;
+    for (const auto& j : jobs_)
+        if (j.submitted) last = std::max(last, j.value);
+    if (last) gpu_->waitAsync(last);
+    inFlight_ = 0;
+    std::fill(resultState_.begin(), resultState_.end(), 0);
+}
+
 void FgPlayback::reset()
 {
+    if (async_ && gpu_) waitAsyncJobs();
     entries_.clear();
     jobs_.clear();
     for (size_t i = 0; i < outputBusy_.size(); ++i) outputBusy_[i] = int(i) == shownImage_;
@@ -166,6 +197,7 @@ void FgPlayback::releaseImage(int index)
 
 double FgPlayback::pictureWallMs() const
 {
+    if (async_) return lagMs_;
     if (!measured_) return 0.0;
     double total = 0;
     for (size_t i = 0; i < stepMs_.size(); ++i) total += stepCost(i);
@@ -205,6 +237,18 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
 {
     if (!ensure(picture.width, picture.height, error)) return false;
     if (discontinuity) reset();
+    if (async_) {
+        // The slot about to be overwritten must not be read by a run still queued or running.
+        const int next = interpolator_.nextSlot();
+        uint64_t wait = 0;
+        for (auto it = jobs_.begin(); it != jobs_.end();) {
+            if (it->earlier != next && it->later != next) { ++it; continue; }
+            if (it->submitted) { wait = std::max(wait, it->value); ++it; continue; }
+            dropEntry(it->entry);
+            it = jobs_.erase(it);
+        }
+        if (wait && gpu_->asyncCompletedValue() < wait) gpu_->waitAsync(wait);
+    }
     const int slot = interpolator_.push(frame, picture);
     if (slot < 0) {
         error = "frame generation: pack failed";
@@ -232,6 +276,7 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
             job.t = float(j) / float(fit);
             job.image = image;
             job.entry = e.id;
+            job.time = e.time;
             entries_.push_back(e);
             jobs_.push_back(job);
         }
@@ -246,8 +291,88 @@ bool FgPlayback::addSource(const gfx::CommandFrame& frame, const gfx::Image& pic
     return true;
 }
 
-bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow)
+double FgPlayback::requiredDelaySeconds() const
 {
+    return needKnown_ ? std::max(0.0, needMean_ + 3.0 * needDev_ + 0.001) : 0.0;
+}
+
+bool FgPlayback::workAsync(const gfx::CommandFrame& frame, double mediaNow, double delay)
+{
+    // Results of runs that completed: into their pictures, in submission order.
+    const uint64_t completed = gpu_->asyncCompletedValue();
+    while (!jobs_.empty() && jobs_.front().submitted && jobs_.front().value <= completed) {
+        const Job job = jobs_.front();
+        jobs_.pop_front();
+        --inFlight_;
+        lagMs_ = lagMs_ <= 0 ? (mediaNow - job.submitClock) * 1000.0 : 0.9 * lagMs_ + 0.1 * (mediaNow - job.submitClock) * 1000.0;
+        resultState_[size_t(job.result)] = 2;   // free once this frame is submitted
+        // How far behind its picture's time it became ready, counting the display delay: the
+        // delay that would have shown it in time (every run, also those that came too late).
+        const double need = mediaNow + delay - job.time;
+        if (!needKnown_) {
+            needMean_ = need;
+            needDev_ = 0.002;
+            needKnown_ = true;
+        } else {
+            needDev_ = 0.95 * needDev_ + 0.05 * std::abs(need - needMean_);
+            needMean_ = 0.95 * needMean_ + 0.05 * need;
+        }
+        for (auto& e : entries_)
+            if (e.id == job.entry) {
+                if (!interpolator_.finishFrom(frame, job.later, results_[size_t(job.result)].buffer, outputs_[size_t(job.image)]))
+                    return false;
+                e.ready = true;
+            }
+    }
+    return true;
+}
+
+void FgPlayback::afterSubmit(double mediaNow)
+{
+    if (!async_ || !gpu_ || !interpolator_.ready()) return;
+    uint64_t graphics = 0;
+    if (!gpu_->signalGraphics(graphics)) return;
+    for (auto& state : resultState_)
+        if (state == 2) state = 0;
+    // Two runs queued at most: a third would only finish later than the pictures it is for.
+    for (auto it = jobs_.begin(); it != jobs_.end() && inFlight_ < 2;) {
+        if (it->submitted) { ++it; continue; }
+        double due = -1;
+        for (const auto& e : entries_)
+            if (e.id == it->entry) due = e.time;
+        const double expected = (lagMs_ > 0 ? lagMs_ : pictureWallMs() > 0 ? pictureWallMs() : 12.0) / 1000.0;
+        if (due < 0 || mediaNow + expected * 0.8 > due) {
+            if (due >= 0) dropEntry(it->entry);
+            it = jobs_.erase(it);
+            continue;
+        }
+        int result = -1;
+        for (size_t r = 0; r < resultState_.size(); ++r)
+            if (resultState_[r] == 0) { result = int(r); break; }
+        if (result < 0) break;
+        gfx::CommandFrame compute;
+        uint64_t value = 0;
+        if (!gpu_->beginAsyncFrame(compute) ||
+            !interpolator_.recordJob(compute, it->earlier, it->later, it->t, results_[size_t(result)].buffer) ||
+            !gpu_->submitAsync(compute, graphics, value)) {
+            log::error(kComponent, "async frame generation submission failed; back to the frame's command buffer");
+            async_ = false;
+            return;
+        }
+        resultState_[size_t(result)] = 1;
+        it->submitted = true;
+        it->started = true;
+        it->value = value;
+        it->result = result;
+        it->submitClock = mediaNow;
+        ++inFlight_;
+        ++it;
+    }
+}
+
+bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double delay)
+{
+    if (async_) return workAsync(frame, mediaNow, delay);
     auto& net = interpolator_.network();
     if (profiling_ && !measured_) {
         std::vector<double> ms;
@@ -349,10 +474,15 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
         if (!e.real) {
             if (!e.ready) {
                 ++stats_.late;
-                const size_t before = jobs_.size();
-                const bool running = !jobs_.empty() && jobs_.front().entry == e.id && jobs_.front().started;
-                std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id; });
-                if (running && jobs_.size() < before) interpolator_.abandon();
+                if (async_) {
+                    // A submitted run completes anyway (its result is then thrown away).
+                    std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id && !j.submitted; });
+                } else {
+                    const size_t before = jobs_.size();
+                    const bool running = !jobs_.empty() && jobs_.front().entry == e.id && jobs_.front().started;
+                    std::erase_if(jobs_, [&](const Job& j) { return j.entry == e.id; });
+                    if (running && jobs_.size() < before) interpolator_.abandon();
+                }
             }
             releaseImage(e.image);
         }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 // The video inside the Qt Quick scene. Qt Quick renders on Veyra's VkDevice
 // (QQuickGraphicsDevice::fromDeviceObjects) with the basic (GUI-thread) render
 // loop, so the one queue is never used from two threads. Every frame that has
@@ -45,6 +47,7 @@ private:
     void releaseDisplay();
 
     QTimer tick_;
+    std::atomic<bool> wakePending_{false};
     QMetaObject::Connection beforeRendering_, frameSwapped_;
     gfx::Image display_;
     QSGTexture* texture_ = nullptr;

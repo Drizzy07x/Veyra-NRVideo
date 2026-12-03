@@ -66,8 +66,18 @@ public:
     // Worker: network steps for at most the budget of estimated GPU time. A job that
     // cannot finish before its picture is due (at `mediaNow` + frames needed x refresh)
     // is not started: its picture is dropped (late) and the next job runs instead.
-    bool work(const gfx::CommandFrame& frame, double mediaNow);
+    // `delay`: how far mediaNow runs behind the source clock (live; 0 for files), for the
+    // async latency statistics.
+    bool work(const gfx::CommandFrame& frame, double mediaNow, double delay = 0.0);
     bool working() const { return !jobs_.empty(); }
+    // Async compute (VulkanContext::hasAsyncCompute and VEYRA_FG_ASYNC=1): the network
+    // runs whole on the compute queue beside Qt Quick's frames. Call once the frame that work()
+    // and addSource() recorded into was submitted (QQuickWindow::frameSwapped).
+    void afterSubmit(double mediaNow);
+    bool asyncMode() const { return async_; }
+    // Async: the display delay (behind the newest source) at which in-between pictures were
+    // ready in time, from the recent ones; 0 until measured.
+    double requiredDelaySeconds() const;
 
     // Consumer: the newest picture due at `mediaNow` that is ready, written into an image
     // of the picture size (SHADER_READ_ONLY_OPTIMAL); nullptr when the shown picture stays.
@@ -101,6 +111,12 @@ private:
         uint64_t entry = 0;
         size_t step = 0;
         bool started = false;
+        // async
+        bool submitted = false;
+        uint64_t value = 0;     // async timeline value of its submission
+        int result = -1;        // results_ index
+        double submitClock = 0; // mediaNow at submission
+        double time = 0;        // its picture's time
     };
     bool ensure(uint32_t width, uint32_t height, std::string& error);
     int takeImage();
@@ -142,6 +158,18 @@ private:
     double timestampNs_ = 1.0;
     double factor_ = 1.0;
     uint32_t rejectStreak_ = 0;
+
+    // Async compute.
+    static constexpr uint32_t kResults = 3;
+    bool async_ = false;
+    std::vector<gfx::Buffer> results_;
+    std::vector<int> resultState_;      // 0 free, 1 in use, 2 read by the frame being submitted
+    uint32_t inFlight_ = 0;
+    double lagMs_ = 0;                  // submission -> result seen, EWMA
+    double needMean_ = 0, needDev_ = 0; // ready time behind the entry's due time (delay included), seconds
+    bool needKnown_ = false;
+    void waitAsyncJobs();
+    bool workAsync(const gfx::CommandFrame& frame, double mediaNow, double delay);
     FgPlaybackStats stats_;
 };
 

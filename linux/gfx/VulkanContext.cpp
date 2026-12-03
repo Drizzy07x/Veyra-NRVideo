@@ -255,6 +255,15 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
         error = "no graphics+compute queue family";
         return false;
     }
+    asyncFamily_ = UINT32_MAX;
+    const char* asyncEnv = std::getenv("VEYRA_ASYNC_COMPUTE");
+    if (!(asyncEnv && asyncEnv[0] == '0'))
+        for (uint32_t i = 0; i < familyCount; ++i)
+            if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                families[i].queueCount > 0 && families[i].timestampValidBits > 0) {
+                asyncFamily_ = i;
+                break;
+            }
 
     VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceVulkan11Features s11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -345,10 +354,12 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     queueInfo.queueFamilyIndex = queueFamily_;
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
+    VkDeviceQueueCreateInfo queueInfos[2] = {queueInfo, queueInfo};
+    queueInfos[1].queueFamilyIndex = asyncFamily_;
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.pNext = &enable;
-    info.queueCreateInfoCount = 1;
-    info.pQueueCreateInfos = &queueInfo;
+    info.queueCreateInfoCount = asyncFamily_ != UINT32_MAX ? 2 : 1;
+    info.pQueueCreateInfos = queueInfos;
     info.enabledExtensionCount = uint32_t(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
     VkResult r = vkCreateDevice(physical_, &info, nullptr, &device_);
@@ -358,6 +369,7 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
         return false;
     }
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
+    if (asyncFamily_ != UINT32_MAX) vkGetDeviceQueue(device_, asyncFamily_, 0, &asyncQueue_);
     pushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
         vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
     if (!pushDescriptorSet) {
@@ -375,22 +387,32 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
         error = std::string("timeline semaphore ") + vkResultName(r);
         return false;
     }
+    if (asyncQueue_ && vkCreateSemaphore(device_, &semInfo, nullptr, &asyncTimeline_) != VK_SUCCESS) {
+        asyncQueue_ = VK_NULL_HANDLE;
+        asyncFamily_ = UINT32_MAX;
+        asyncTimeline_ = VK_NULL_HANDLE;
+    }
+    asyncNextValue_ = 0;
     nextValue_ = 0;
     float16Storage_ = e12.shaderFloat16 && e11.storageBuffer16BitAccess;
     log::info(kComponent, std::format("device created queueFamily={} presentation={} storageReadWithoutFormat={} float16={} storage16={} "
-        "coopMatrix64={}", queueFamily_, desc.presentation ? 1 : 0, enable.features.shaderStorageImageReadWithoutFormat ? 1 : 0,
-        e12.shaderFloat16 ? 1 : 0, e11.storageBuffer16BitAccess ? 1 : 0, coopMatrix64_ ? 1 : 0));
+        "coopMatrix64={} asyncCompute={}", queueFamily_, desc.presentation ? 1 : 0, enable.features.shaderStorageImageReadWithoutFormat ? 1 : 0,
+        e12.shaderFloat16 ? 1 : 0, e11.storageBuffer16BitAccess ? 1 : 0, coopMatrix64_ ? 1 : 0,
+        asyncQueue_ ? std::format("family {}", asyncFamily_) : std::string("off")));
     return true;
 }
 
 bool VulkanContext::createSlots(const ContextDesc& desc, std::string& error)
 {
     slots_.resize(std::max(2u, desc.commandSlotCount));
-    for (size_t i = 0; i < slots_.size(); ++i) {
-        Slot& slot = slots_[i];
+    asyncSlots_.resize(asyncQueue_ ? 4 : 0);
+    const size_t total = slots_.size() + asyncSlots_.size();
+    for (size_t i = 0; i < total; ++i) {
+        const bool async = i >= slots_.size();
+        Slot& slot = async ? asyncSlots_[i - slots_.size()] : slots_[i];
         VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        poolInfo.queueFamilyIndex = queueFamily_;
+        poolInfo.queueFamilyIndex = async ? asyncFamily_ : queueFamily_;
         VkResult r = vkCreateCommandPool(device_, &poolInfo, nullptr, &slot.pool);
         if (r != VK_SUCCESS) {
             error = std::string("vkCreateCommandPool ") + vkResultName(r);
@@ -405,7 +427,7 @@ bool VulkanContext::createSlots(const ContextDesc& desc, std::string& error)
             error = std::string("vkAllocateCommandBuffers ") + vkResultName(r);
             return false;
         }
-        const std::string name = std::format("upload-slot{}", i);
+        const std::string name = async ? std::format("upload-async{}", i - slots_.size()) : std::format("upload-slot{}", i);
         if (!createBuffer(desc.uploadBytesPerSlot, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, slot.upload, name.c_str())) {
             error = "upload buffer allocation failed";
@@ -420,13 +442,19 @@ void VulkanContext::shutdown()
 {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
-        for (Slot& slot : slots_) {
-            destroyBuffer(slot.upload);
-            if (slot.pool) vkDestroyCommandPool(device_, slot.pool, nullptr);
-        }
+        for (auto* list : {&slots_, &asyncSlots_})
+            for (Slot& slot : *list) {
+                destroyBuffer(slot.upload);
+                if (slot.pool) vkDestroyCommandPool(device_, slot.pool, nullptr);
+            }
         slots_.clear();
+        asyncSlots_.clear();
         if (timeline_) vkDestroySemaphore(device_, timeline_, nullptr);
         timeline_ = VK_NULL_HANDLE;
+        if (asyncTimeline_) vkDestroySemaphore(device_, asyncTimeline_, nullptr);
+        asyncTimeline_ = VK_NULL_HANDLE;
+        asyncQueue_ = VK_NULL_HANDLE;
+        asyncFamily_ = UINT32_MAX;
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
         log::info(kComponent, "device destroyed");
@@ -542,9 +570,103 @@ bool VulkanContext::waitIdle()
     return device_ == VK_NULL_HANDLE || vkDeviceWaitIdle(device_) == VK_SUCCESS;
 }
 
+bool VulkanContext::beginAsyncFrame(CommandFrame& frame)
+{
+    if (!asyncQueue_) return false;
+    const uint32_t index = asyncNextSlot_;
+    Slot& slot = asyncSlots_[index];
+    if (slot.retireValue) {
+        VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        info.semaphoreCount = 1;
+        info.pSemaphores = &asyncTimeline_;
+        info.pValues = &slot.retireValue;
+        if (vkWaitSemaphores(device_, &info, 10'000'000'000ull) != VK_SUCCESS) {
+            log::error(kComponent, std::format("async slot {} wait for value {} failed", index, slot.retireValue));
+            return false;
+        }
+    }
+    asyncNextSlot_ = (asyncNextSlot_ + 1) % uint32_t(asyncSlots_.size());
+    vkResetCommandPool(device_, slot.pool, 0);
+    slot.uploadCursor = 0;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(slot.cmd, &begin) != VK_SUCCESS) return false;
+    frame.slot = index;
+    frame.cmd = slot.cmd;
+    frame.async = true;
+    return true;
+}
+
+bool VulkanContext::submitAsync(const CommandFrame& frame, uint64_t waitGraphics, uint64_t& signalled)
+{
+    if (!asyncQueue_ || !frame.async || vkEndCommandBuffer(frame.cmd) != VK_SUCCESS) return false;
+    const uint64_t value = ++asyncNextValue_;
+    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    wait.semaphore = timeline_;
+    wait.value = waitGraphics;
+    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signal.semaphore = asyncTimeline_;
+    signal.value = value;
+    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkCommandBufferSubmitInfo cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cmd.commandBuffer = frame.cmd;
+    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submit.waitSemaphoreInfoCount = waitGraphics ? 1 : 0;
+    submit.pWaitSemaphoreInfos = &wait;
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos = &cmd;
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &signal;
+    const VkResult r = vkQueueSubmit2(asyncQueue_, 1, &submit, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) {
+        log::error(kComponent, std::format("async vkQueueSubmit2 {} value={}", vkResultName(r), value));
+        return false;
+    }
+    asyncSlots_[frame.slot].retireValue = value;
+    signalled = value;
+    return true;
+}
+
+uint64_t VulkanContext::asyncCompletedValue() const
+{
+    uint64_t value = 0;
+    if (asyncTimeline_) vkGetSemaphoreCounterValue(device_, asyncTimeline_, &value);
+    return value;
+}
+
+bool VulkanContext::waitAsync(uint64_t value, uint64_t timeoutNs)
+{
+    if (!asyncTimeline_ || value == 0) return true;
+    VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    info.semaphoreCount = 1;
+    info.pSemaphores = &asyncTimeline_;
+    info.pValues = &value;
+    return vkWaitSemaphores(device_, &info, timeoutNs) == VK_SUCCESS;
+}
+
+bool VulkanContext::signalGraphics(uint64_t& signalled)
+{
+    const uint64_t value = ++nextValue_;
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signal.semaphore = timeline_;
+    signal.value = value;
+    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &signal;
+    const VkResult r = vkQueueSubmit2(queue_, 1, &submit, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) {
+        log::error(kComponent, std::format("graphics signal {} value={}", vkResultName(r), value));
+        return false;
+    }
+    signalled = value;
+    return true;
+}
+
 bool VulkanContext::allocUpload(const CommandFrame& frame, VkDeviceSize size, VkDeviceSize alignment, UploadAlloc& out)
 {
-    Slot& slot = slots_[frame.slot];
+    Slot& slot = frame.async ? asyncSlots_[frame.slot] : slots_[frame.slot];
     alignment = std::max<VkDeviceSize>(alignment, 16);
     VkDeviceSize offset = (slot.uploadCursor + alignment - 1) / alignment * alignment;
     if (offset + size > slot.upload.size) {
@@ -671,6 +793,13 @@ bool VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bo
     info.size = size;
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const uint32_t families[2] = {queueFamily_, asyncFamily_};
+    if (asyncFamily_ != UINT32_MAX) {
+        // Shared with the async compute queue (no ownership transfers; buffers lose nothing).
+        info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = 2;
+        info.pQueueFamilyIndices = families;
+    }
     VkResult r = vkCreateBuffer(device_, &info, nullptr, &out.buffer);
     if (r != VK_SUCCESS) {
         log::error(kComponent, std::string("vkCreateBuffer ") + vkResultName(r));

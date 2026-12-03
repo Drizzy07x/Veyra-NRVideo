@@ -52,6 +52,8 @@ public:
     // `picture`: config size, SHADER_READ_ONLY_OPTIMAL (left so). Returns the slot it went
     // to (the ring index after the previous push), or -1 on failure.
     int push(const gfx::CommandFrame& frame, const gfx::Image& picture);
+    // The slot the next push() overwrites.
+    int nextSlot() const { return int(uint32_t(newest_ + 1) % kSlots); }
     // Export: a pair exists once two pictures were pushed since the last reset().
     bool hasPair() const { return frames_ >= 2; }
     // Export: the picture at t between the last two pushes, in one go.
@@ -63,6 +65,13 @@ public:
     // (RGBA16F storage image, config size; left SHADER_READ_ONLY_OPTIMAL). `later` decides
     // the cut test: across a cut the output is the later picture.
     bool finishGenerate(const gfx::CommandFrame& frame, int later, gfx::Image& output);
+    // Async compute: the whole run for (earlier, later, t) into an async frame, ending with a copy
+    // of the network output into `result` (outputBytes()). Runs complete once submitted, so the
+    // next run may reuse their encoder features.
+    bool recordJob(const gfx::CommandFrame& computeFrame, int earlier, int later, float t, VkBuffer result);
+    // Then, on the graphics queue once that submission completed: `result` into `output`.
+    bool finishFrom(const gfx::CommandFrame& frame, int later, VkBuffer result, gfx::Image& output);
+    VkDeviceSize outputBytes() const { return VkDeviceSize(paddedW_) * paddedH_ * 3 * 4; }
     // The picture of a slot itself, through the same conversion (shown real frames).
     bool slotPicture(const gfx::CommandFrame& frame, int slot, gfx::Image& output);
 

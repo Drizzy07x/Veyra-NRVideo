@@ -27,11 +27,22 @@ VideoView::VideoView()
     tick_.setTimerType(Qt::PreciseTimer);
     connect(&tick_, &QTimer::timeout, this, &VideoView::onTick);
     if (s_engine) s_engine->renderRequested = [this] { wake(); };
+    if (s_engine)
+        s_engine->setFrameQueued([this] {
+            if (!wakePending_.exchange(true))
+                QMetaObject::invokeMethod(this, [this] {
+                    wakePending_ = false;
+                    wake();
+                }, Qt::QueuedConnection);
+        });
 }
 
 VideoView::~VideoView()
 {
-    if (s_engine) s_engine->renderRequested = nullptr;
+    if (s_engine) {
+        s_engine->renderRequested = nullptr;
+        s_engine->setFrameQueued(nullptr);
+    }
     releaseDisplay();
 }
 

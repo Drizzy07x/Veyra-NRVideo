@@ -31,7 +31,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Vulkan 1.3 REQUIRED)
-find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Qml Quick)
+find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Qml Quick DBus)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
   libavformat libavcodec libavutil libswscale libswresample)
@@ -234,7 +234,7 @@ add_executable(veyra_linux
 set_target_properties(veyra_linux PROPERTIES AUTOMOC ON)
 qt_add_resources(veyra_linux veyra_linux_qml PREFIX "/veyra" BASE app FILES app/qml/Main.qml app/qml/Overlay.qml)
 set_target_properties(veyra_linux PROPERTIES OUTPUT_NAME "veyra")
-target_link_libraries(veyra_linux PRIVATE veyra_linux_core Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick)
+target_link_libraries(veyra_linux PRIVATE veyra_linux_core Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::DBus)
 target_compile_options(veyra_linux PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 # Build tree: shaders resolve next to the binary dir; install tree: share/veyra.
 target_compile_definitions(veyra_linux PRIVATE

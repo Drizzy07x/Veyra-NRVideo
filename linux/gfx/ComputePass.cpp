@@ -2,6 +2,7 @@
 
 #include "common/Log.h"
 
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -215,10 +216,16 @@ bool ComputePass::bind(const CommandFrame& frame, std::span<const PassResource> 
         dummiesReady_ = true;
     }
 
+    // Fixed storage: this runs for every dispatch (hundreds per generated picture).
+    constexpr size_t kMaxBindings = 32;
     const size_t count = reflection_.bindings.size();
-    std::vector<VkWriteDescriptorSet> writes(count);
-    std::vector<VkDescriptorImageInfo> images(count);
-    std::vector<VkDescriptorBufferInfo> buffers(count);
+    if (count > kMaxBindings) {
+        log::error(kComponent, std::format("{}: {} bindings (at most {})", name_, count, kMaxBindings));
+        return false;
+    }
+    std::array<VkWriteDescriptorSet, kMaxBindings> writes;
+    std::array<VkDescriptorImageInfo, kMaxBindings> images{};
+    std::array<VkDescriptorBufferInfo, kMaxBindings> buffers{};
     for (size_t i = 0; i < count; ++i) {
         const ReflectedBinding& b = reflection_.bindings[i];
         VkWriteDescriptorSet& w = writes[i];
@@ -272,7 +279,7 @@ bool ComputePass::bind(const CommandFrame& frame, std::span<const PassResource> 
         }
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
-    context_->pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, uint32_t(writes.size()), writes.data());
+    context_->pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, uint32_t(count), writes.data());
     return true;
 }
 

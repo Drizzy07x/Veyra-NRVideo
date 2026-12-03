@@ -1,4 +1,7 @@
 #include "app/UiBridge.h"
+
+#include <QDBusInterface>
+#include <QDBusReply>
 #include "engine/LutLibrary.h"
 
 #include "app/Exporter.h"
@@ -134,6 +137,7 @@ UiBridge::UiBridge(PlaybackEngine& engine, bool persist, QObject* parent) : QObj
     status_.setInterval(250);
     connect(&status_, &QTimer::timeout, this, [this] {
         emit statusChanged();
+        updateInhibit();
     });
     status_.start();
     hide_.setSingleShot(true);
@@ -274,6 +278,25 @@ QString UiBridge::title() const
 QString UiBridge::mediaInfo() const { return QString::fromStdString(player_.mediaDescription()); }
 double UiBridge::duration() const { return player_.duration(); }
 double UiBridge::position() const { return player_.position(); }
+void UiBridge::updateInhibit()
+{
+    const bool want = player_.hasMedia() && !player_.paused();
+    if (want == (inhibitCookie_ != 0)) return;
+    QDBusInterface saver(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
+        QStringLiteral("org.freedesktop.ScreenSaver"));
+    if (!saver.isValid()) return;
+    if (want) {
+        const QDBusReply<uint> reply = saver.call(QStringLiteral("Inhibit"), QStringLiteral("Veyra"), QStringLiteral("Playing video"));
+        if (reply.isValid() && reply.value()) {
+            inhibitCookie_ = reply.value();
+            log::info(kComponent, "screen saver inhibited while playing");
+        }
+    } else {
+        saver.call(QStringLiteral("UnInhibit"), inhibitCookie_);
+        inhibitCookie_ = 0;
+    }
+}
+
 bool UiBridge::paused() const { return player_.paused(); }
 double UiBridge::volume() const { return player_.volume(); }
 bool UiBridge::muted() const { return player_.muted(); }

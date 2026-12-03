@@ -79,6 +79,7 @@ struct UploadAlloc {
 struct CommandFrame {
     uint32_t slot = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    bool async = false;   // recorded for the async compute queue (its own slots and upload rings)
 };
 
 class VulkanContext {
@@ -144,6 +145,22 @@ public:
 
     bool formatSupports(VkFormat format, VkFormatFeatureFlags2 features) const;
 
+    // Async compute: a second queue from a compute-only family (none: false), so long compute
+    // work (frame generation) runs beside Qt Quick's frames instead of inside them. Buffers are
+    // created shared by both families; images stay exclusive to the graphics queue.
+    // VEYRA_ASYNC_COMPUTE=0 turns it off.
+    bool hasAsyncCompute() const { return asyncQueue_ != VK_NULL_HANDLE; }
+    // Waits for the slot's previous submission, then begins its command buffer.
+    bool beginAsyncFrame(CommandFrame& frame);
+    // Submits after the graphics timeline reached `waitGraphics` (0: no wait); `signalled`
+    // receives the async timeline value.
+    bool submitAsync(const CommandFrame& frame, uint64_t waitGraphics, uint64_t& signalled);
+    uint64_t asyncCompletedValue() const;
+    bool waitAsync(uint64_t value, uint64_t timeoutNs = 1'000'000'000ull);
+    // An empty graphics-queue submission that signals the graphics timeline once every command
+    // submitted before it completed (e.g. Qt Quick's frame, which Veyra does not submit).
+    bool signalGraphics(uint64_t& signalled);
+
 private:
     struct Slot {
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -175,6 +192,12 @@ private:
     uint64_t nextValue_ = 0;
     uint32_t nextSlot_ = 0;
     std::vector<Slot> slots_;
+    uint32_t asyncFamily_ = UINT32_MAX;
+    VkQueue asyncQueue_ = VK_NULL_HANDLE;
+    VkSemaphore asyncTimeline_ = VK_NULL_HANDLE;
+    uint64_t asyncNextValue_ = 0;
+    uint32_t asyncNextSlot_ = 0;
+    std::vector<Slot> asyncSlots_;
     AdapterInfo adapter_{};
 };
 
