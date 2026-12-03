@@ -51,8 +51,15 @@ public:
     bool setMultiplier(uint32_t multiplier, std::string& error);
     uint32_t multiplier() const { return multiplier_; }
     bool enabled() const { return multiplier_ > 1; }
-    // Display refresh: each frame gets the refresh interval minus `reserveMs` of network work.
+    // Display refresh: each frame gets the refresh interval minus `reserveMs` of network work,
+    // less the measured GPU time of the frame's source work (see beginSourceTiming).
     void setRefresh(double hz, double reserveMs);
+    // Bracket a frame's source work (ingest, effects, addSource) with GPU timestamps. The
+    // network gets that much less of the frame (heavy effects leave it less room) and the
+    // wall-time estimate uses the average room per refresh.
+    void beginSourceTiming(const gfx::CommandFrame& frame);
+    void endSourceTiming(const gfx::CommandFrame& frame);
+    double sourceMs() const { return sourceMs_; }
     // RIFE flow scale: 1, 0.5, 0.25, or 0 = automatic (0.5 above 720 picture lines).
     void setScale(float scale) { scale_ = scale; }
 
@@ -124,6 +131,8 @@ private:
     double stepCost(size_t step) const;
     double jobCost(const Job& job, size_t fromStep) const;
     void readChunkTimes();
+    void readSourceTimes();
+    double averageBudgetMs() const;
     void dropEntry(uint64_t id);
 
     gfx::VulkanContext* gpu_ = nullptr;
@@ -158,6 +167,15 @@ private:
     double timestampNs_ = 1.0;
     double factor_ = 1.0;
     uint32_t rejectStreak_ = 0;
+    // GPU time of the source work in frames that ingest a picture (mean and mean deviation, ms).
+    static constexpr uint32_t kSourceSlots = 8;
+    VkQueryPool sourceQueries_ = VK_NULL_HANDLE;
+    bool sourcePending_[kSourceSlots] = {};
+    uint32_t nextSource_ = 0;
+    int sourceOpen_ = -1;               // slot opened by beginSourceTiming in this frame
+    bool sourceThisFrame_ = false;      // this frame ingested a picture (work() charges it)
+    double sourceMs_ = 0, sourceDev_ = 0;
+    double gapMs_ = 0;                  // source picture interval, EWMA
 
     // Async compute.
     static constexpr uint32_t kResults = 3;

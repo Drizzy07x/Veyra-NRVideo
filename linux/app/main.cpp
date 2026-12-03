@@ -54,7 +54,9 @@ void usage()
         "       veyra <input> --export <output> [--encoder name] [--quality q] [--size WxH] [effect flags]\n\n"
         "options:\n"
         "  --fullscreen          start fullscreen (F / F11 toggles)\n"
-        "  --no-vsync            present without waiting for vblank (swap interval 0)\n"
+        "  --no-vsync            present without waiting for vblank (swap interval 0; default for\n"
+        "                        capture devices on Wayland, where the compositor still paces frames)\n"
+        "  --vsync               always wait for vblank (FIFO), also for capture on Wayland\n"
         "  --loop                restart at the end of the stream\n"
         "  --exit-at-end         quit when the stream ends\n"
         "  --exit-after <sec>    close after a fixed wall time (smoke tests)\n"
@@ -133,7 +135,7 @@ int main(int argc, char** argv)
     bool selftest = false, bench = false;
     uint64_t benchFrames = 600;
     std::string logPath;
-    bool noEffects = false, persist = true, noUi = false, openPanel = false, vsync = true;
+    bool noEffects = false, persist = true, noUi = false, openPanel = false, vsync = true, vsyncForced = false;
     std::string grabPath, exportPath, exportEncoder, fgModel;
     uint32_t fgMultiplier = 1;
     float fgScale = 0.0f;   // 0: export 1, playback automatic
@@ -165,7 +167,8 @@ int main(int argc, char** argv)
         else if (a == "--bench") bench = true;
         else if (a == "--probe") return app::runProbe(value());
         else if (a == "--fullscreen") options.fullscreen = true;
-        else if (a == "--no-vsync") vsync = false;
+        else if (a == "--no-vsync") { vsync = false; vsyncForced = true; }
+        else if (a == "--vsync") { vsync = true; vsyncForced = true; }
         else if (a == "--loop") options.loop = true;
         else if (a == "--exit-at-end") options.exitAtEnd = true;
         else if (a == "--exit-after") options.exitAfterSeconds = std::atof(value().c_str());
@@ -354,6 +357,13 @@ int main(int argc, char** argv)
         view.setVulkanInstance(&instance);
         view.setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(gpu.physicalDevice(), gpu.device(),
             int(gpu.queueFamily()), 0));
+        // Capture on Wayland: present in mailbox mode. The compositor never tears and still
+        // throttles Qt Quick to the refresh, but a finished frame replaces a queued one instead
+        // of waiting behind it (measured ~2 ms less from arrival to recording at 120 Hz).
+        if (!vsyncForced && media::isCaptureDevice(options.path) && QGuiApplication::platformName().startsWith("wayland")) {
+            vsync = false;
+            log::info("app", "capture on Wayland: presenting without vsync wait (--vsync to keep FIFO)");
+        }
         if (!vsync) {
             QSurfaceFormat format = view.format();
             format.setSwapInterval(0);

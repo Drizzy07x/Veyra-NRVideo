@@ -133,8 +133,9 @@ picture lines. The network input becomes a multiple of 64 / scale.
 off/2X/3X; the choice and the flow resolution are stored in
 veyra-linux.conf): source pictures go through the effects up to three frames
 ahead of their time; each RIFE run is spread over several display refreshes
-(budget: refresh interval minus 2.5 ms, calibrated continuously against GPU
-timestamps) because one run costs more than a refresh and shares the queue
+(budget: refresh interval minus 1.5 ms, and in frames that take a new source
+picture also minus that picture's measured GPU time for ingest, effects and
+packing; calibrated continuously against GPU timestamps) because one run costs more than a refresh and shares the queue
 with Qt Quick. A picture that cannot be ready in time is not computed, one that
 is not ready when the next is due is skipped (the panel status counts them);
 source frames never wait. At most one picture per display refresh is
@@ -163,13 +164,31 @@ YUYV stays the default); YUYV becomes NV12 in one pass in the capture reader
 (about 0.8 ms). With the GPU in its default power profile the RX 7700 runs
 this load at 1.5-1.8 GHz and the network takes 10-11 ms instead of 8.5 ms,
 enough to fall behind in motion; `power_dpm_force_performance_level=high`
-keeps it at full clock.
+keeps it at full clock. Fullscreen 1080p (NIS on, network 1920x1152 at scale
+0.5, 9.6 ms per picture): 60 in-between pictures per second over 3 minutes,
+display delay 29 ms, GPU about 66% busy; the source work (ingest, denoise,
+SMAA T2x, NIS, pack) measured 1.2 ms of GPU per source picture.
+
+On Wayland a capture source presents without the vsync wait by default
+(mailbox: the compositor never tears and still paces Qt Quick to the refresh,
+but a finished frame replaces a queued one instead of waiting behind it);
+`--vsync` keeps FIFO. A capture stream that delivers nothing for 6 s (a
+console in rest mode) is restarted every 6 s until frames come back, so the
+picture returns when the source wakes without reopening Veyra.
+
+A UltraSemi USB3 card (345f:2131) that the kernel had autosuspended after a
+night without signal no longer answered at all (descriptor reads timed out,
+port power cycling did not help); rebinding its xHCI controller brought it
+back. Keeping the card out of autosuspend avoids that:
+`ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="345f", ATTR{idProduct}=="2131", ATTR{power/control}="on"`
+in a udev rule.
 
 `VEYRA_FG_ASYNC=1` runs the network whole on an async compute queue (a
 compute-only queue family, buffers shared by both families) instead of in
 slices inside Qt Quick's frames; results are picked up by the next frame
-after they complete. It is opt-in until measured on a >60 Hz display (at
-60 Hz it needs a longer delay than the slices).
+after they complete. It stays opt-in: measured on the 120 Hz display it
+needed 16.4 ms from submission to a usable picture (the result is seen two
+frames later) against 12 ms for the slices, so a 31-33 ms delay instead of 29.
 
 While something plays, Veyra holds an org.freedesktop.ScreenSaver inhibition:
 capture gameplay gives the desktop no input, which would otherwise blank the
@@ -268,7 +287,7 @@ Effect flags for one run (stored settings untouched): `--no-effects`,
 `--nis [sharpness]`, `--lut <file.cube|name> [strength]`, `--beauty [restore]`. Recording / camera:
 `--record <dir>`, `--record-encoder <name>`, `--virtual-camera [/dev/videoN]`.
 Other options: `--fullscreen`, `--loop`, `--start <sec>`,
-`--volume <0-150>`, `--no-audio`, `--no-vsync`, `--panel`, `--no-ui`,
+`--volume <0-150>`, `--no-audio`, `--no-vsync`, `--vsync`, `--panel`, `--no-ui`,
 `--validation`, `--log <file>`, `--verbose`; `veyra --help` lists all.
 Capture options: `/dev/video0?width=1920&height=1080&fps=60&format=nv12`.
 
