@@ -53,6 +53,8 @@ struct ConvConstants {
 struct EltwiseConstants {
     uint32_t outDims[4], outStrides[4], aStrides[4], bStrides[4];
     uint32_t aOffset, bOffset, outOffset, total, aSpace, bSpace, outSpace, code, blocksize, groupsX, alpha, pad0;
+    uint32_t cStrides[4], kStrides[4];
+    uint32_t cOffset, cSpace, second, out2Offset, out2Space, kOffset, kSpace, pad1;
 };
 struct ResizeConstants {
     Segments seg;
@@ -352,6 +354,19 @@ struct RifeNet::Impl {
             c.outSpace = uint32_t(s.out.space);
             c.total = uint32_t(s.out.count());
             c.code = uint32_t(s.code);
+            if (s.inputCount > 2) {
+                put4(c.cStrides, s.in[2].strides);
+                c.cOffset = uint32_t(s.in[2].offset);
+                c.cSpace = uint32_t(s.in[2].space);
+            }
+            if (s.second) {
+                c.second = 1;
+                c.out2Offset = uint32_t(s.out2.offset);
+                c.out2Space = uint32_t(s.out2.space);
+                put4(c.kStrides, s.scale2.strides);
+                c.kOffset = uint32_t(s.scale2.offset);
+                c.kSpace = uint32_t(s.scale2.space);
+            }
             c.blocksize = s.blocksize;
             c.alpha = bits(s.alpha);
             return eltwise.dispatch(frame, r, &c, sizeof(c), uint32_t((s.out.dims[3] + 63) / 64), uint32_t((s.out.dims[2] + 3) / 4),

@@ -53,6 +53,8 @@ template <typename F> void forEachRead(const PlanStep& s, F&& fn)
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
+        if (s.inputCount > 2) fn(s.in[2]);
+        if (s.second) fn(s.scale2);
     }
     if ((s.op == StepOp::Conv && s.residual) || s.op == StepOp::GridSample) fn(s.in[1]);
 }
@@ -62,6 +64,8 @@ template <typename F> void forEachView(PlanStep& s, F&& fn)
     if (s.op == StepOp::Eltwise) {
         fn(s.in[0]);
         if (s.inputCount > 1) fn(s.in[1]);
+        if (s.inputCount > 2) fn(s.in[2]);
+        if (s.second) { fn(s.scale2); fn(s.out2); }
     }
     if ((s.op == StepOp::Conv && s.residual) || s.op == StepOp::GridSample) fn(s.in[1]);
     fn(s.out);
@@ -609,6 +613,58 @@ bool Planner::planNode(size_t index, std::string& error)
         setOperand(n.outputs[0], single(v));
         return true;
     }
+    if (op == "Mul" && n.inputs.size() == 2) {
+        // Mul(x, constant) -> Add(., y): one step a * b + c; a later Mul(that sum, constant)
+        // becomes its second output.
+        const Value* m0 = find(n.inputs[0]);
+        const Value* m1 = find(n.inputs[1]);
+        size_t ai = 0;
+        const OnnxNode* add = soleConsumer(n.outputs[0], ai);
+        if (m0 && m1 && m0->isConst != m1->isConst && add && add->op == "Add" && add->inputs.size() == 2) {
+            const std::string& yName = add->inputs[0] == n.outputs[0] ? add->inputs[1] : add->inputs[0];
+            const Value* y = find(yName);
+            if (y && !y->isConst) {
+                PlanStep s;
+                s.op = StepOp::Eltwise;
+                s.code = EltwiseCode::MulAdd;
+                s.name = add->name;
+                s.inputCount = 3;
+                if (!viewOf(m0->isConst ? n.inputs[1] : n.inputs[0], s.in[0], error) ||
+                    !viewOf(m0->isConst ? n.inputs[0] : n.inputs[1], s.in[1], error) || !viewOf(yName, s.in[2], error))
+                    return false;
+                int64_t d[4];
+                for (int k = 0; k < 4; ++k) {
+                    d[k] = std::max({s.in[0].dims[k], s.in[1].dims[k], s.in[2].dims[k]});
+                    for (int j = 0; j < 3; ++j)
+                        if (s.in[j].dims[k] != 1 && s.in[j].dims[k] != d[k]) { error = std::format("MulAdd '{}': shapes do not broadcast", add->name); return false; }
+                }
+                for (auto& v : s.in) broadcastTo(v, d);
+                s.out = newDense(d);
+                absorbed_.insert(ai);
+                const auto users = consumers_.find(add->outputs[0]);
+                if (users != consumers_.end())
+                    for (const size_t j : users->second) {
+                        const OnnxNode& m2 = model_.nodes[j];
+                        if (m2.op != "Mul" || m2.inputs.size() != 2 || absorbed_.count(j)) continue;
+                        const std::string& kName = m2.inputs[0] == add->outputs[0] ? m2.inputs[1] : m2.inputs[0];
+                        const Value* k = find(kName);
+                        if (!k || !k->isConst || !constView(kName, k->constant, s.scale2, error)) continue;
+                        bool fits = true;
+                        for (int q = 0; q < 4; ++q) fits = fits && (s.scale2.dims[q] == 1 || s.scale2.dims[q] == d[q]);
+                        if (!fits) continue;
+                        broadcastTo(s.scale2, d);
+                        s.second = true;
+                        s.out2 = newDense(d);
+                        absorbed_.insert(j);
+                        setOperand(m2.outputs[0], single(s.out2));
+                        break;
+                    }
+                setOperand(add->outputs[0], single(s.out));
+                emit(s);
+                return true;
+            }
+        }
+    }
     if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
         PlanStep s;
         s.op = StepOp::Eltwise;
@@ -668,7 +724,8 @@ void Planner::eliminateDeadSteps()
     auto read = [&](const TensorView& v) { if (v.space == Space::Arena) live.insert(v.storage); };
     for (size_t i = plan_.steps.size(); i-- > 0;) {
         const PlanStep& s = plan_.steps[i];
-        if (s.out.space == Space::Output || (s.out.space == Space::Arena && live.count(s.out.storage))) {
+        if (s.out.space == Space::Output || (s.out.space == Space::Arena && live.count(s.out.storage)) ||
+            (s.second && live.count(s.out2.storage))) {
             keep[i] = true;
             forEachRead(s, read);
         }
