@@ -2,9 +2,9 @@ name: Linux OBS filter checks
 on:
   push:
     branches: [main, 'codex/pr-integration-*']
-    paths: ['linux/obs/**', 'tests/obs-filter/**', 'CMakeLists.txt', '.github/workflows/obs-filter-checks.yml']
+    paths: ['linux/obs/**', 'linux/CMakeLists.txt', 'tests/obs-filter/**', 'CMakeLists.txt', '.github/workflows/obs-filter-checks.yml']
   pull_request:
-    paths: ['linux/obs/**', 'tests/obs-filter/**', 'CMakeLists.txt', '.github/workflows/obs-filter-checks.yml']
+    paths: ['linux/obs/**', 'linux/CMakeLists.txt', 'tests/obs-filter/**', 'CMakeLists.txt', '.github/workflows/obs-filter-checks.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,11 +47,12 @@ jobs:
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends libobs-dev ninja-build
       - name: Configure portable OBS module
-        run: cmake -S . -B out/obs -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        # The native player has its own job (linux-app-checks.yml) with Qt/Vulkan/DXC.
+        run: cmake -S . -B out/obs -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DVEYRA_LINUX_APP=OFF
       - name: Compile module and parser tests
         run: cmake --build out/obs --parallel 2
       - name: Reject malformed LUT files
-        run: ctest --test-dir out/obs --output-on-failure --timeout 30
+        run: ctest --test-dir out/obs --output-on-failure --timeout 30 --no-tests=error
       - name: Verify install layout
         run: |
           DESTDIR="$PWD/out/stage" cmake --install out/obs --prefix /usr

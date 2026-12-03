@@ -20,12 +20,16 @@ if(NOT VEYRA_DISPLAY_VERSION MATCHES "^${PROJECT_VERSION}")
 endif()
 
 # ---------------------------------------------------------------------------
-# Linux: the OBS filter module only. Every target below is COM / D3D11 / D3D12
-# / Win32 bound, so the portable part of the pipeline lives in linux/ instead
-# of growing ifdefs through 100k lines of Windows code. See docs/OBS_FILTER.md.
+# Linux: the native Vulkan player (linux/app) and the OBS filter module
+# (linux/obs). Every target below is COM / D3D11 / D3D12 / Win32 bound, so the
+# Linux backends live in linux/ and share the platform-neutral headers and the
+# HLSL shaders (compiled to SPIR-V) instead of growing ifdefs through 100k
+# lines of Windows code. See docs/LINUX.md and docs/OBS_FILTER.md.
 # ---------------------------------------------------------------------------
 if(NOT WIN32)
-  add_subdirectory(linux/obs)
+  # At root scope so `ctest --test-dir <build>` finds the tests in linux/.
+  include(CTest)
+  add_subdirectory(linux)
   return()
 endif()
 add_subdirectory(src/virtualcam)

@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "app/PlaybackEngine.h"
+#include "engine/LutLibrary.h"
+
+#include "common/Log.h"
+
+#include <Qt>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <filesystem>
+#include <format>
+
+extern "C" {
+#include <libavutil/frame.h>
+}
+
+namespace veyra::lnx::app {
+namespace {
+constexpr const char* kComponent = "player";
+}
+
+PlaybackEngine::PlaybackEngine(PlayerOptions options) : options_(std::move(options)) {}
+
+PlaybackEngine::~PlaybackEngine()
+{
+    stopDecoder();
+    releaseGpu();
+}
+
+bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
+{
+    // Stop and reset everything tied to the previous input (explicit reset:
+    // new stream). The GPU, swapchain and effect settings stay.
+    stopDecoder();
+    decoder_.close();
+    audioDecoder_.close();
+    {
+        std::lock_guard lock(queueMutex_);
+        queue_.clear();
+        decoderEnded_ = false;
+        seekTarget_.reset();
+        ++seekGeneration_;
+    }
+    {
+        std::lock_guard lock(audioMutex_);
+        audioSeek_.reset();
+        audioEnded_ = false;
+    }
+    stop_ = false;
+    audioActive_ = false;
+    haveFrame_ = false;
+    pending_.reset();
+    ended_ = false;
+    clockStarted_ = false;
+    paused_ = false;
+    currentPts_ = 0;
+    historyReset_ = true;
+    displayDirty_ = true;
+    options_.path = path;
+    if (!decoder_.open(path, error)) {
+        options_.path.clear();
+        requestRender();
+        if (mediaChanged) mediaChanged();
+        return false;
+    }
+    const auto& info = decoder_.info();
+    if (info.width && info.height) frameAspect_ = double(info.width) / info.height;
+    decodeThread_ = std::thread([this] { decodeLoop(); });
+    if (options_.audio && !decoder_.info().live) {
+        std::string audioError;
+        if (audioDecoder_.open(options_.path, audioError) &&
+            audioOut_.open(audioDecoder_.sampleRate(), media::AudioDecoder::kChannels,
+                std::filesystem::path(options_.path).filename().string(), audioError)) {
+            audioOut_.setVolume(options_.volume);
+            audioActive_ = true;
+            audioThread_ = std::thread([this] { audioLoop(); });
+        } else if (!audioError.empty()) {
+            log::warn(kComponent, "audio disabled: " + audioError);
+        } else {
+            log::info(kComponent, "no audio stream");
+        }
+    }
+    if (options_.startSeconds > 0) requestSeek(options_.startSeconds);
+    options_.startSeconds = 0; // only for the first input
+    requestRender();
+    if (mediaChanged) mediaChanged();
+    return true;
+}
+
+void PlaybackEngine::audioLoop()
+{
+    uint64_t generation = audioOut_.generation();
+    while (!stop_) {
+        std::optional<double> seek;
+        {
+            std::unique_lock lock(audioMutex_);
+            audioWake_.wait(lock, [&] { return stop_ || audioSeek_ || !audioEnded_; });
+            if (stop_) break;
+            seek = audioSeek_;
+            audioSeek_.reset();
+            if (seek) audioEnded_ = false;
+        }
+        if (seek) {
+            generation = audioOut_.generation(); // seekAudio() already flushed
+            audioDecoder_.seek(*seek);
+            continue;
+        }
+        media::AudioChunk chunk;
+        const auto r = audioDecoder_.next(chunk);
+        if (r == media::AudioDecoder::Result::Chunk) {
+            audioOut_.write(std::move(chunk.samples), chunk.ptsSeconds, generation); // false: flushed meanwhile
+        } else {
+            if (r == media::AudioDecoder::Result::Error) log::error(kComponent, "audio decoder stopped on error");
+            std::lock_guard lock(audioMutex_);
+            if (!audioSeek_) audioEnded_ = true;
+        }
+    }
+}
+
+void PlaybackEngine::seekAudio(double seconds)
+{
+    if (!audioActive_) return;
+    {
+        std::lock_guard lock(audioMutex_);
+        audioSeek_ = seconds;
+    }
+    audioOut_.flush(); // unblocks a waiting write and drops queued samples now
+    audioWake_.notify_all();
+}
+
+double PlaybackEngine::mediaTime(Clock::time_point now)
+{
+    // Audio is the master clock while it has one; the wall-clock anchor follows
+    // it so playback continues smoothly where audio ends or stalls.
+    if (audioActive_ && clockStarted_ && !paused_) {
+        if (const auto audio = audioOut_.clock(now)) {
+            anchorPts_ = *audio;
+            anchorTime_ = now;
+        }
+    }
+    return anchorPts_ + std::chrono::duration<double>(now - anchorTime_).count();
+}
+
+double PlaybackEngine::duration() const { return options_.path.empty() ? 0.0 : decoder_.info().durationSeconds; }
+
+std::string PlaybackEngine::mediaDescription() const
+{
+    if (options_.path.empty()) return {};
+    const auto& info = decoder_.info();
+    std::string text = std::format("{}x{} {} {:.3f} fps {}", info.width, info.height, info.codec, info.fps, info.pixelFormat);
+    text += audioActive_ ? " | " + audioDecoder_.description() : " | no audio";
+    return text;
+}
+
+void PlaybackEngine::setPaused(bool paused)
+{
+    if (paused == paused_ || options_.path.empty()) return;
+    paused_ = paused;
+    if (audioActive_) audioOut_.setPaused(paused_);
+    if (!paused_) clockStarted_ = false; // PauseResume: re-anchor the clock
+    displayDirty_ = true;
+    requestRender();
+    log::info(kComponent, paused_ ? "pause" : "resume");
+}
+
+void PlaybackEngine::seekTo(double seconds)
+{
+    if (!options_.path.empty() && !decoder_.info().live) requestSeek(seconds);
+}
+
+void PlaybackEngine::setVolume(float volume)
+{
+    options_.volume = std::clamp(volume, 0.0f, 1.5f);
+    muted_ = false;
+    audioOut_.setVolume(options_.volume);
+}
+
+void PlaybackEngine::setMuted(bool muted)
+{
+    muted_ = muted;
+    audioOut_.setVolume(muted_ ? 0.0f : options_.volume);
+}
+
+bool PlaybackEngine::setEffects(const engine::EffectSettings& settings)
+{
+    if (auto e = settings.validate(); !e.empty()) {
+        log::warn(kComponent, "effect settings rejected: " + e);
+        return false;
+    }
+    pendingEffects_ = settings;
+    effectsDirty_ = true;
+    displayDirty_ = true;
+    requestRender();
+    return true;
+}
+
+void PlaybackEngine::stopDecoder()
+{
+    stop_ = true;
+    queueSpace_.notify_all();
+    audioWake_.notify_all();
+    audioOut_.close(); // wakes a blocked write
+    if (decodeThread_.joinable()) decodeThread_.join();
+    if (audioThread_.joinable()) audioThread_.join();
+}
+
+void PlaybackEngine::decodeLoop()
+{
+    // After a seek the decoder restarts at the preceding keyframe; frames
+    // before the target are decoded but not queued (accurate seek).
+    // Live capture never waits for queue space: the oldest frame is dropped
+    // (counted) so latency stays at most kQueueDepth frames.
+    const bool live = decoder_.info().live;
+    double dropBefore = -1.0;
+    bool wrapping = false, markDiscontinuity = false; // loop wrap -> first frame after it re-anchors the clock
+    while (!stop_) {
+        std::optional<double> seek;
+        uint64_t generation = 0;
+        {
+            std::unique_lock lock(queueMutex_);
+            if (!live)
+                queueSpace_.wait(lock, [&] { return stop_ || seekTarget_ || (!decoderEnded_ && queue_.size() < kQueueDepth); });
+            if (stop_) break;
+            seek = seekTarget_;
+            seekTarget_.reset();
+            generation = seekGeneration_;
+            if (seek) {
+                queue_.clear();
+                decoderEnded_ = false;
+            }
+        }
+        if (seek) {
+            dropBefore = decoder_.seek(*seek) ? *seek : -1.0;
+            markDiscontinuity = wrapping;
+            wrapping = false;
+            continue;
+        }
+        media::DecodedFrame frame;
+        const auto r = decoder_.next(frame);
+        std::lock_guard lock(queueMutex_);
+        if (generation != seekGeneration_) continue; // a seek landed meanwhile: drop stale output
+        if (r == media::VideoDecoder::Result::Frame) {
+            if (frame.ptsKnown && frame.ptsSeconds + 1e-3 < dropBefore) continue;
+            dropBefore = -1.0;
+            frame.discontinuity = markDiscontinuity;
+            markDiscontinuity = false;
+            if (live && queue_.size() >= kQueueDepth) {
+                queue_.pop_front();
+                ++dropped_;
+            }
+            queue_.push_back(std::move(frame));
+        } else if (live) {
+            // No signal / transient device error: keep trying until stopped.
+            queueMutex_.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            queueMutex_.lock();
+        } else if (r == media::VideoDecoder::Result::End && options_.loop) {
+            wrapping = true;
+            seekTarget_ = 0.0;
+            ++seekGeneration_;
+            seekAudio(0.0);
+        } else {
+            decoderEnded_ = true;
+            if (r == media::VideoDecoder::Result::Error) log::error(kComponent, "decoder stopped on error");
+            else log::info(kComponent, "end of stream");
+        }
+    }
+}
+
+void PlaybackEngine::requestSeek(double seconds)
+{
+    const double duration = decoder_.info().durationSeconds;
+    seconds = std::max(0.0, duration > 0 ? std::min(seconds, duration - 0.5) : seconds);
+    {
+        std::lock_guard lock(queueMutex_);
+        seekTarget_ = seconds;
+        ++seekGeneration_;
+        queue_.clear();
+    }
+    queueSpace_.notify_all();
+    seekAudio(seconds);
+    clockStarted_ = false; // re-anchor on the first frame after the seek (explicit reset)
+    historyReset_ = true;  // temporal effects must not blend across the jump
+    displayDirty_ = true;
+    requestRender();
+    log::info(kComponent, std::format("seek -> {:.2f}s", seconds));
+}
+
+bool PlaybackEngine::handleKey(int key)
+{
+    switch (key) {
+    case Qt::Key_Space: setPaused(!paused_); break;
+    case Qt::Key_Left: seekTo(currentPts_ - 5); break;
+    case Qt::Key_Right: seekTo(currentPts_ + 5); break;
+    case Qt::Key_Down: seekTo(currentPts_ - 60); break;
+    case Qt::Key_Up: seekTo(currentPts_ + 60); break;
+    case Qt::Key_F: case Qt::Key_F11: if (fullscreenToggleRequested) fullscreenToggleRequested(); break;
+    case Qt::Key_Q: if (quitRequested) quitRequested(); break;
+    case Qt::Key_M: setMuted(!muted_); log::info(kComponent, muted_ ? "mute" : "unmute"); break;
+    case Qt::Key_9: case Qt::Key_0: case Qt::Key_Minus: case Qt::Key_Plus: case Qt::Key_Equal: {
+        const bool up = key == Qt::Key_0 || key == Qt::Key_Plus || key == Qt::Key_Equal;
+        setVolume(options_.volume + (up ? 0.05f : -0.05f));
+        log::info(kComponent, std::format("volume {:.0f}%", options_.volume * 100));
+        break;
+    }
+    case Qt::Key_D: case Qt::Key_C: case Qt::Key_A: case Qt::Key_N:
+    case Qt::Key_BracketLeft: case Qt::Key_BracketRight: {
+        using veyra::engine::AntiAliasMethod;
+        auto s = pendingEffects_;
+        switch (key) {
+        case Qt::Key_D: s.denoiseEnabled = !s.denoiseEnabled; break;
+        case Qt::Key_C: s.color.enabled = !s.color.enabled; break;
+        case Qt::Key_A: // off -> FXAA -> SMAA -> MLAA -> off
+            if (!s.antiAlias.enabled) { s.antiAlias.enabled = true; s.antiAlias.method = AntiAliasMethod::Fxaa; s.antiAlias.quality = 1; }
+            else if (s.antiAlias.method == AntiAliasMethod::Fxaa) { s.antiAlias.method = AntiAliasMethod::Smaa; s.antiAlias.quality = 2; }
+            else if (s.antiAlias.method == AntiAliasMethod::Smaa) { s.antiAlias.method = AntiAliasMethod::Mlaa; s.antiAlias.quality = 0; }
+            else s.antiAlias.enabled = false;
+            break;
+        case Qt::Key_N:
+            s.upscaler = s.upscaler == engine::Upscaler::Nis ? engine::Upscaler::Bilinear : engine::Upscaler::Nis;
+            break;
+        case Qt::Key_BracketLeft: s.nisSharpness = std::max(0.0f, s.nisSharpness - 0.05f); break;
+        case Qt::Key_BracketRight: s.nisSharpness = std::min(1.0f, s.nisSharpness + 0.05f); break;
+        }
+        if (setEffects(s) && effectsChanged) effectsChanged(s);
+        break;
+    }
+    default: return false;
+    }
+    return true;
+}
+
+bool PlaybackEngine::initGpu(gfx::VulkanContext& gpu, std::string& error)
+{
+    gpu_ = &gpu;
+    effects_.setLutResolver(engine::lutResolver());
+    if (!ingest_.create(gpu, options_.shaderDir, error) || !effects_.create(gpu, options_.shaderDir, error) ||
+        !encode_.create(gpu, (std::filesystem::path(options_.shaderDir) / "ScaleBlit.spv").string(), error) ||
+        !recorder_.create(gpu, options_.shaderDir, error) || !camera_.create(gpu, options_.shaderDir, error))
+        return false;
+    effectsDirty_ = displayDirty_ = true;
+    if (!options_.recordDirectory.empty()) {
+        RecordingOptions r;
+        r.directory = options_.recordDirectory;
+        r.encoder = options_.recordEncoder;
+        r.audio = options_.audio;
+        std::string recordError;
+        if (!startRecording(r, recordError)) log::error(kComponent, "recording: " + recordError);
+    }
+    if (options_.virtualCamera) {
+        VirtualCameraOptions c;
+        c.device = options_.virtualCameraDevice;
+        std::string cameraError;
+        if (!startVirtualCamera(c, cameraError)) log::error(kComponent, "virtual camera: " + cameraError);
+    }
+    return true;
+}
+
+void PlaybackEngine::releaseGpu()
+{
+    if (!gpu_) return;
+    stopRecording();
+    recorder_.destroy();
+    camera_.destroy();
+    gpu_->waitIdle();
+    ingest_.destroy();
+    effects_.destroy();
+    encode_.destroy();
+    gpu_->destroyImage(working_);
+    gpu_ = nullptr;
+}
+
+void PlaybackEngine::setDisplaySize(uint32_t width, uint32_t height)
+{
+    if (width == displayW_ && height == displayH_) return;
+    displayW_ = width;
+    displayH_ = height;
+    displayDirty_ = true;
+}
+
+bool PlaybackEngine::needsRecord() const
+{
+    return gpu_ && displayW_ && displayH_ && (pending_.has_value() || displayDirty_ || effectsDirty_);
+}
+
+bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
+{
+    waitMs = 20;
+    if (options_.exitAfterSeconds > 0 && std::chrono::duration<double>(now - started_).count() >= options_.exitAfterSeconds) {
+        if (quitRequested) quitRequested();
+        return false;
+    }
+    if (options_.path.empty()) return needsRecord();
+
+    // Pick the newest frame that is due; older due frames are dropped (late).
+    bool ended = false;
+    bool picked = false;
+    {
+        std::lock_guard lock(queueMutex_);
+        ended = decoderEnded_ && queue_.empty();
+        if (appliedSeekGeneration_ != seekGeneration_) {
+            appliedSeekGeneration_ = seekGeneration_;
+            clockStarted_ = false;
+            pending_.reset(); // a frame from before the seek must not be shown
+        }
+        if (decoder_.info().live && !queue_.empty() && !paused_) {
+            // Live: newest frame now; anything older is late by definition.
+            while (!queue_.empty()) {
+                if (pending_) ++dropped_;
+                pending_ = std::move(queue_.front());
+                queue_.pop_front();
+                picked = true;
+            }
+        } else if (!queue_.empty() && (!clockStarted_ || !paused_ || !haveFrame_)) {
+            if (!clockStarted_) {
+                if (!pending_) {
+                    pending_ = std::move(queue_.front());
+                    queue_.pop_front();
+                    picked = true;
+                }
+            } else {
+                const double mediaNow = mediaTime(now);
+                while (!queue_.empty() && queue_.front().ptsSeconds <= mediaNow && !queue_.front().discontinuity) {
+                    if (pending_) ++dropped_; // due earlier but not displayed yet: superseded
+                    pending_ = std::move(queue_.front());
+                    queue_.pop_front();
+                    picked = true;
+                }
+                // Loop wrap: the timeline restarts, so the clock re-anchors on that
+                // frame (explicit reset, like a seek) instead of racing through it.
+                if (!queue_.empty() && queue_.front().discontinuity && !pending_) {
+                    queue_.front().discontinuity = false;
+                    clockStarted_ = false;
+                    historyReset_ = true;
+                    pending_ = std::move(queue_.front());
+                    queue_.pop_front();
+                    picked = true;
+                }
+            }
+        }
+        if (decoder_.info().live) waitMs = 2;
+        else if (!paused_) {
+            if (queue_.empty()) waitMs = ended ? 50 : 2; // decoder behind: poll briefly
+            else if (clockStarted_)
+                waitMs = std::clamp(int((queue_.front().ptsSeconds - mediaTime(now)) * 1000.0), 1, 20);
+            else waitMs = 1;
+        }
+    }
+    if (picked) queueSpace_.notify_one();
+    if (paused_ && clockStarted_)
+        anchorTime_ = now - std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(currentPts_ - anchorPts_)); // hold media time while paused
+    if (ended && !ended_) {
+        ended_ = true;
+        if (options_.exitAtEnd && quitRequested) quitRequested();
+    }
+
+    const double windowSeconds = std::chrono::duration<double>(now - statsTime_).count();
+    if (windowSeconds >= 1.0) {
+        statsLine_ = std::format("{:.1f} fps shown · {:.1f} frames/s drawn · {} dropped · ingest {:.2f} ms · effects {:.2f} ms",
+            shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds, dropped_,
+            shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0);
+        log::info(kComponent, std::format("pts={:.2f}s shown={:.1f}/s drawn={:.1f}/s dropped={} ingest={:.2f}ms/frame "
+            "effects={:.2f}ms (CPU record)", currentPts_, shownWindow_ / windowSeconds, presentsWindow_ / windowSeconds,
+            dropped_, shownWindow_ ? ingestMsWindow_ / shownWindow_ : 0.0, shownWindow_ ? effectsMsWindow_ / shownWindow_ : 0.0));
+        if (audioActive_) {
+            if (const auto audio = audioOut_.clock(now))
+                log::trace(kComponent, std::format("audio clock {:.3f}s video pts {:.3f}s (A-V {:+.1f} ms)", *audio, currentPts_,
+                    (*audio - currentPts_) * 1000.0));
+        }
+        statsTime_ = now;
+        shownWindow_ = presentsWindow_ = 0;
+        ingestMsWindow_ = effectsMsWindow_ = 0;
+    }
+    return needsRecord();
+}
+
+void PlaybackEngine::framePresented()
+{
+    ++presents_;
+    ++presentsWindow_;
+}
+
+void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
+{
+    if (!gpu_ || !display.valid()) return;
+    const auto now = Clock::now();
+    VkCommandBuffer cmd = frame.cmd;
+    bool newFrame = false;
+    if (pending_) {
+        media::DecodedFrame next = std::move(*pending_);
+        pending_.reset();
+        engine::YuvPlanesView planes;
+        if (!engine::describeFrame(*next.frame, planes)) {
+            log::error(kComponent, "decoded frame has no upload layout");
+        } else {
+            if (!working_.valid() || working_.width != planes.width || working_.height != planes.height) {
+                gpu_->waitIdle();
+                gpu_->destroyImage(working_);
+                historyReset_ = true; // Resize: explicit reset of temporal effects
+                gpu_->createImage2D(planes.width, planes.height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, working_,
+                    "working-rgba16f");
+                const AVRational sar = next.frame->sample_aspect_ratio;
+                const double sarValue = sar.num > 0 && sar.den > 0 ? double(sar.num) / sar.den : 1.0;
+                frameAspect_ = double(planes.width) * sarValue / planes.height;
+            }
+            const auto t0 = Clock::now();
+            if (working_.valid() && ingest_.record(frame, planes, next.color, working_)) {
+                haveFrame_ = true;
+                newFrame = true;
+                ++shown_;
+                ++shownWindow_;
+                currentPts_ = next.ptsSeconds;
+                if (!clockStarted_) {
+                    clockStarted_ = true;
+                    anchorPts_ = next.ptsSeconds;
+                    anchorTime_ = now;
+                }
+            }
+            ingestMsWindow_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }
+    }
+
+    if (!haveFrame_) {
+        // Nothing decoded yet (or no media): black.
+        gfx::VulkanContext::transition(cmd, display, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, display.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    } else {
+        const auto t0 = Clock::now();
+        if (effectsDirty_) {
+            if (lutReload_) effects_.invalidateLut();
+            lutReload_ = false;
+            effects_.setSettings(pendingEffects_);
+            effectsDirty_ = false;
+        }
+        // A still frame (paused / settings edit / resize) must not feed temporal history twice.
+        const bool reset = historyReset_ || !newFrame;
+        if (newFrame) ++frameSerial_;
+        // Beauty: a redraw of the same frame keeps its faces; the history reset is separate.
+        effects_.setFrameInfo(frameSerial_, currentPts_ * 1000.0, historyReset_);
+        gfx::Image* result = effects_.record(frame, working_, display.width, display.height, reset);
+        historyReset_ = false;
+        if (!result) {
+            log::error(kComponent, "effect chain failed; showing the unprocessed frame");
+            pendingEffects_ = {};
+            effects_.setSettings(pendingEffects_);
+            result = &working_;
+            gfx::VulkanContext::transition(cmd, working_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        // Linear working colour -> sRGB-encoded RGBA8 at the display size
+        // (ScaleBlit encodeSrgb = 1: the linear -> SDR output boundary), with
+        // 1-LSB dither against banding.
+        gfx::VulkanContext::transition(cmd, display, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        const float c[8] = {std::bit_cast<float>(result->width), std::bit_cast<float>(result->height),
+            std::bit_cast<float>(display.width), std::bit_cast<float>(display.height), 1.0f, 1.0f / 255.0f, 0, 0};
+        const gfx::PassResource r[] = {gfx::PassResource::srv(0, result->view), gfx::PassResource::uav(0, display.view)};
+        encode_.dispatch(frame, r, c, sizeof(c), (display.width + 15) / 16, (display.height + 15) / 16);
+        if (newFrame || effectsMsWindow_ == 0)
+            effectsMsWindow_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+    gfx::VulkanContext::transition(cmd, display, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    recorder_.record(frame, display); // what is presented, only while recording
+    camera_.record(frame, display);   // only while the virtual camera is on
+    displayDirty_ = false;
+}
+
+bool PlaybackEngine::startRecording(const RecordingOptions& options, std::string& error)
+{
+    if (!gpu_) {
+        error = "GPU not ready";
+        return false;
+    }
+    if (!recorder_.start(options, error)) return false;
+    if (options.audio) audioOut_.setTap(&recorder_);
+    displayDirty_ = true; // record the current picture even while paused
+    requestRender();
+    return true;
+}
+
+bool PlaybackEngine::startVirtualCamera(const VirtualCameraOptions& options, std::string& error)
+{
+    if (!gpu_) {
+        error = "GPU not ready";
+        return false;
+    }
+    if (!camera_.start(options, error)) return false;
+    displayDirty_ = true; // feed the current picture even while paused
+    requestRender();
+    return true;
+}
+
+void PlaybackEngine::stopRecording()
+{
+    audioOut_.setTap(nullptr);
+    recorder_.stop();
+}
+
+} // namespace veyra::lnx::app

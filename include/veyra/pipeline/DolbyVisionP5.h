@@ -13,7 +13,11 @@
 //   [16..18] lms_to_rgb row 1        [19] curve[1].y
 //   [20..22] lms_to_rgb row 2        [23] curve[1].z
 //   [24..26] curve[2]                [27] 1.0 when the block is live, else 0.0
-#include "veyra/pipeline/FramePacket.h"
+#ifdef _WIN32
+#include "veyra/pipeline/FramePacket.h" // Windows callers rely on the D3D12 handles too
+#else
+#include "veyra/pipeline/FrameDescription.h"
+#endif
 #include <cstdint>
 
 namespace veyra::pipeline {

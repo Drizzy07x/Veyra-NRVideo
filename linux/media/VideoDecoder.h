@@ -1,0 +1,91 @@
+#pragma once
+
+// FFmpeg demux + decode for the Linux player. Output frames are always in one
+// of the layouts YuvIngest uploads directly (NV12, P010/P016, planar 4:2:0
+// 8/10/12-bit); anything else goes through swscale to NV12 or P010 so the GPU
+// pass sees the same plane contract as the Windows NV12/P010 ingress.
+//
+// Colour metadata is resolved with the shared veyra::pipeline helpers, seeded
+// like the Windows MediaFileSource (desktop SDR keeps code values).
+
+#include "veyra/pipeline/FrameDescription.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+struct AVBufferRef;
+struct AVCodec;
+struct AVCodecContext;
+struct AVFormatContext;
+struct AVFrame;
+struct AVPacket;
+struct SwsContext;
+
+namespace veyra::lnx::media {
+
+struct AVFrameDeleter { void operator()(AVFrame* f) const; };
+using FramePtr = std::unique_ptr<AVFrame, AVFrameDeleter>;
+
+struct DecodedFrame {
+    FramePtr frame;
+    double ptsSeconds = 0;   // NaN-free: frames without PTS get the previous + 1/fps
+    bool ptsKnown = false;
+    uint64_t index = 0;
+    pipeline::ColorDescription color;
+    bool discontinuity = false; // first frame after a loop wrap: the player re-anchors its clock
+};
+
+struct StreamInfo {
+    uint32_t width = 0, height = 0;
+    double fps = 0;
+    double durationSeconds = 0;
+    std::string codec;
+    std::string pixelFormat;
+    std::string hwaccel; // empty: software decode
+    bool live = false;   // capture device: no seek, no duration, show newest frame
+};
+
+class V4l2Capture;
+
+// True for capture-device inputs (/dev/videoN, v4l2://...).
+bool isCaptureDevice(const std::string& path);
+
+class VideoDecoder {
+public:
+    enum class Result { Frame, End, Error };
+
+    VideoDecoder();
+    ~VideoDecoder();
+    VideoDecoder(const VideoDecoder&) = delete;
+    VideoDecoder& operator=(const VideoDecoder&) = delete;
+
+    bool open(const std::string& path, std::string& error);
+    void close();
+    Result next(DecodedFrame& out);
+    bool seek(double seconds);
+    const StreamInfo& info() const { return info_; }
+
+private:
+    bool normalize(AVFrame* decoded, DecodedFrame& out);
+    bool reopenCodec();
+
+    AVFormatContext* format_ = nullptr;
+    AVCodecContext* codec_ = nullptr;
+    const AVCodec* decoder_ = nullptr;
+    AVBufferRef* hwDevice_ = nullptr; // our reference, for a re-opened context
+    AVPacket* packet_ = nullptr;
+    SwsContext* sws_ = nullptr;
+    int streamIndex_ = -1;
+    double timeBase_ = 0;
+    double lastPts_ = 0;
+    bool havePts_ = false;
+    bool draining_ = false;
+    uint64_t frameIndex_ = 0;
+    pipeline::ColorDescription streamColor_{};
+    StreamInfo info_{};
+    std::unique_ptr<V4l2Capture> capture_;
+    double captureEpoch_ = -1;
+};
+
+} // namespace veyra::lnx::media

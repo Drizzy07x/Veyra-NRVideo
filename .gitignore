@@ -29,3 +29,6 @@ CMakeUserPresets.json
 startup-music.mp3
 BGM.MP3
 __pycache__/
+
+# Linux local toolchain downloads (DXC)
+/deps/

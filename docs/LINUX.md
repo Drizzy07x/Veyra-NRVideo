@@ -1,0 +1,196 @@
+# Veyra on Linux
+
+Native Linux player built on Vulkan and Qt Quick. It shares the
+platform-neutral pipeline headers, settings structs and the **unmodified HLSL
+shaders** with the Windows build; DXC compiles them to SPIR-V instead of DXIL.
+The Windows build is untouched: the root `CMakeLists.txt` enters `linux/` only
+on non-Windows hosts.
+
+Status (2026-12-02): playback, the vendor-neutral effects (with .cube LUTs and
+beauty),
+audio, the UI, export, live recording, a v4l2loopback virtual camera, hardware
+decode and V4L2 capture are ported. The vendor AI features of the Windows app
+are not (see below). Everything listed was tested on one machine except where
+the table at the end says otherwise.
+
+## What works
+
+```
+FFmpeg demux/decode (VA-API or software)  or  V4L2 capture
+  -> bounded queue -> upload NV12/P010 planes -> YuvToLinearRgb (RGBA16F linear)
+  -> VideoDenoise -> ColorGradePass (+ texture/clarity/dehaze) -> FXAA/SMAA/MLAA -> NIS
+  -> ScaleBlit sRGB encode at the display size -> Qt Quick scene (controls drawn over it)
+```
+
+- **Playback**: files and URLs, PTS-paced with audio as master clock, late
+  frames dropped and counted, accurate seek, pause, loop, fullscreen, drag and
+  drop. Colour resolved per frame with the shared `resolveFrameColor` /
+  `workingTransferCode`; HDR10/HLG tone-mapped to SDR by the shader's BT.2390
+  path; Dolby Vision P5 through the shared packer.
+- **Effects** (same shaders, constants and tier thresholds as Windows; the
+  settings are the shared `engine/*Settings.h` structs):
+  video denoise; colour grade (exposure, contrast, highlights, shadows, whites,
+  blacks, temperature, tint, vibrance, saturation, texture, clarity, dehaze);
+  anti-aliasing FXAA (3 tiers), SMAA (4 tiers, optional T2x/4x temporal),
+  MLAA; NIS scaling + sharpening to the window. `.cube` LUTs (1D/3D, the
+  shared Windows parser) with strength and input space (Cineon log / sRGB /
+  PQ), sampled tetrahedrally by the same shader; imported files live in
+  `~/.local/share/Veyra/luts` (`$VEYRA_DATA_DIR` overrides) with the same
+  manifest as Windows, so export resolves the same names.
+- **Beauty** (face restore + skin smoothing, after the colour grade at source
+  size): the YuNet face detector, the MediaPipe 468-point face mesh, the GPU
+  face tracking and the node passes, all as the unmodified Windows shaders.
+  The networks are planned from the model files exactly like on Windows (the
+  plan code is copied from `src/beauty/*Gpu.cpp`; the ONNX/TFLite readers are
+  shared). The model files are not in the repository: put
+  `face_detection_yunet_2023mar.onnx` (OpenCV Zoo `47534e27`, MIT) and
+  `face_landmark.tflite` (MediaPipe v0.8.9, Apache-2.0) in
+  `~/.local/share/Veyra/models` (or `$VEYRA_MODEL_DIR`,
+  `<prefix>/share/veyra/models`; a development tree also finds them under
+  `deps/models/*`). SHA-256 values are in THIRD_PARTY_NOTICES.md. Without the
+  detector the stage is skipped and the panel says why; without the mesh,
+  faces use the oval from their box.
+- **Audio**: PipeWire stream (float stereo, surround downmixed), 350 ms
+  bounded queue, mute/volume.
+- **UI**: Qt Quick renders on Veyra's own `VkDevice`
+  (`QQuickGraphicsDevice::fromDeviceObjects`, basic render loop). Each frame
+  with new work, the engine records its commands into Qt Quick's frame command
+  buffer before the main render pass and the scene samples the result as a
+  texture. No second window or subsurface, so the controls overlay the video
+  on Wayland and X11 alike. Control bar, effects panel (Tab), open dialog,
+  capture device menu, export. Settings persist in
+  `~/.config/Veyra/veyra-linux.conf`.
+- **Export** (`--export`, or Effects panel -> Export): decode -> effects ->
+  sRGB encode -> `RgbToNv12` -> readback (export only, never on the playback
+  path) -> encoder -> mux; audio is stream-copied when the container accepts
+  it. Encoder order: `av1_vaapi` (sizes that are multiples of 16, see below),
+  `libsvtav1`, `libopenh264`, `libvpx-vp9`, `ffv1`.
+- **Live recording** (R, the ● Record button, or `--record <dir>`): the
+  presented picture (effects included, controls not) at the shown size plus
+  the sound PipeWire plays (before volume/mute), into a fragmented MP4
+  (`~/Videos/Veyra/Veyra-<date>-<time>.mp4`). One RgbToNv12 pass per frame and
+  a copy into the command slot's host buffer, read when the slot comes round
+  again, so the render thread never waits; readback only exists while
+  recording. Variable frame rate on the presentation clock, AAC 48 kHz with
+  silence for gaps; a size change continues in `-2`, `-3`... Encoders:
+  `av1_vaapi` (multiples of 16), `libsvtav1` (realtime preset), `libopenh264`,
+  `libvpx-vp9`; a full encoder queue skips and counts frames.
+- **Virtual camera** (V, Effects panel, or `--virtual-camera [/dev/videoN]`):
+  the presented picture as NV12 (height 1080, picture aspect) written to a
+  v4l2loopback device, which browsers, call apps and OBS see as a webcam. Same
+  bounded readback as recording; the newest frame wins when the writer is
+  behind. Needs the module: `sudo modprobe v4l2loopback exclusive_caps=1
+  card_label="Veyra Virtual Camera"`.
+- **Hardware decode**: VA-API whenever FFmpeg has a VA-API-capable decoder for
+  the codec and a device opens (frames are downloaded as NV12/P010 into the
+  normal upload path); `VEYRA_HWDEC=0` forces software.
+- **Capture**: native V4L2 (mmap streaming), NV12 direct, YUYV via swscale,
+  MJPEG via libavcodec, colorimetry from the driver. Live mode shows the
+  newest frame and drops the oldest when the queue is full.
+
+## Not ported
+
+| Feature | Why not (yet) |
+| --- | --- |
+| NVIDIA NGX (DLSS SR/RR, RTX Video, DLSS-G) | Windows D3D12 runtime; NVIDIA ships no RTX Video for Linux. Not testable here (AMD GPU). |
+| AMD AI denoise (ZLUDA + NGX worker), AMF video SR, XeSS SR/FG, FSR FG, VFG, RIFE (DirectML) | Windows-only DLLs/APIs. A Linux frame generator would be a new implementation (e.g. RIFE on a Vulkan inference runtime), not a port. |
+| HUD / subtitle protection (HudProtect, HudLock, SubtitleHold) | They protect generated frames; without frame generation there is nothing to protect. |
+| HDR output | Qt Quick can request an HDR swapchain (`QSG_RHI_HDR`), but the monitor here reports "HDR: incapable", so it cannot be verified; HDR sources are tone-mapped to SDR. |
+| Live translation | Needs sherpa-onnx for Linux and its models (downloads) plus an audio tap; the UI side is Qt. |
+| Moonlight, PS5 Remote Play (Chiaki), Xbox streaming | Network sources that need the user's host/console to test; not started. |
+
+## Build
+
+Dependencies (openSUSE Tumbleweed names; other distributions have the same
+libraries):
+
+```sh
+sudo zypper install cmake ninja gcc-c++ qt6-base-devel qt6-declarative-devel \
+  vulkan-devel vulkan-headers vulkan-validationlayers pipewire-devel \
+  ffmpeg-8-libavcodec-devel ffmpeg-8-libavformat-devel ffmpeg-8-libavutil-devel \
+  ffmpeg-8-libswscale-devel ffmpeg-8-libswresample-devel
+```
+
+DXC is not packaged by most distributions. Unpack the official Linux release
+of [microsoft/DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler/releases)
+into `deps/dxc` (git-ignored) or pass `-DVEYRA_DXC=/path/to/dxc`. CI pins
+`linux_dxc_2026_09_28.x86_x64.tar.gz` (v1.9.2609) by SHA-256.
+
+```sh
+cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/linux
+ctest --test-dir build/linux --output-on-failure
+build/linux/linux/veyra video.mkv
+sudo cmake --install build/linux          # bin/veyra, share/veyra/shaders, .desktop, icon
+```
+
+Options: `-DVEYRA_LINUX_APP=OFF` builds only the OBS filter;
+`-DVEYRA_LINUX_OBS_FILTER=OFF` skips it (skipped automatically when libobs is
+not installed). See [OBS_FILTER.md](OBS_FILTER.md) for the filter.
+
+## Run
+
+```
+veyra [file|url|/dev/videoN]              no input: open one from the window
+veyra in.mkv --export out.mkv [--encoder libsvtav1] [--quality 30] [--size 1280x720]
+veyra --list-capture                      capture devices/formats and v4l2loopback outputs (does not stream)
+veyra --probe <file>                      streams, packets, time span, audio level (checks exports/recordings)
+veyra --selftest                          GPU correctness tests (ingest + effects)
+veyra --bench <file> [frames]             headless decode + ingest throughput
+```
+
+Effect flags for one run (stored settings untouched): `--no-effects`,
+`--denoise`, `--grade <exposure>`, `--aa fxaa|smaa|smaa-t2x|mlaa`,
+`--nis [sharpness]`, `--lut <file.cube|name> [strength]`, `--beauty [restore]`. Recording / camera:
+`--record <dir>`, `--record-encoder <name>`, `--virtual-camera [/dev/videoN]`.
+Other options: `--fullscreen`, `--loop`, `--start <sec>`,
+`--volume <0-150>`, `--no-audio`, `--no-vsync`, `--panel`, `--no-ui`,
+`--validation`, `--log <file>`, `--verbose`; `veyra --help` lists all.
+Capture options: `/dev/video0?width=1920&height=1080&fps=60&format=nv12`.
+
+Keys: Space pause, ←/→ ∓5 s, ↓/↑ ∓60 s, F / F11 / double-click fullscreen,
+Esc leave fullscreen / quit, M mute, 9/0 volume, Tab effects panel, Ctrl+O
+open, D denoise, C colour, A anti-aliasing (cycle), N NIS, [ ] NIS sharpness,
+R record, V virtual camera.
+`VEYRA_VK_DEVICE=<index>` selects the Vulkan device, `VEYRA_SHADER_DIR`
+overrides the shader location, `VEYRA_HWDEC=0` disables hardware decode.
+
+## Verification (2026-12-02, this machine)
+
+openSUSE Tumbleweed 20261130, KDE Wayland, AMD Radeon RX 7700 (RADV, Mesa
+26.2.8), Qt 6.12.1, FFmpeg 8 (libavcodec 62), PipeWire 1.6, DXC v1.9.2609.
+
+| Check | Result |
+| --- | --- |
+| `--selftest --validation`, RADV and lavapipe | ingest 6/6 (max error 4.9e-4) + effects 20/20 (incl. LUT identity / channel swap / missing file), no validation messages |
+| `--lut` export (9³ .cube) | LUT resolved from the store, manifest SHA-256 equals `sha256sum` of the file |
+| Live recording in the headless KWin, validation on | 1280×720 av1_vaapi: 300/300 frames, 0 skipped; AAC track decodes at −18.6 dBFS RMS vs −18.4 for the source (played at volume 0: the tap is before volume). libsvtav1 realtime: 0 skipped. With every effect + LUT + `--grab`: no validation messages |
+| Beauty networks vs a CPU evaluation of the same model files (`--selftest`, RADV and lavapipe) | YuNet: input preparation exact, the three heads within 4.5e-6 relative; face mesh: 1404 landmarks + face flag on two crops within 1.7e-5 relative; no validation messages |
+| Beauty stage | a frame without faces is bit-identical; "all skin" smoothing on a noisy skin-tone frame lowers the variance 2.8e-4 → 1.5e-6; playback with beauty + SMAA at 60 fps in the headless KWin, validation on; export 1080p → 720p ffv1 75 fps |
+| Loop playback | 60 fps through each wrap (fixed here: libopenh264 rejected packets after the end-of-stream flush, so a drained decoder is re-opened) |
+| Window in a private headless `kwin_wayland --virtual`, all effects + `--start 2`, validation on | no validation messages, 60 fps steady; `--grab` screenshots show video, controls and panel |
+| Effects at 1080p | ~0.2 ms CPU record per frame; GPU time not measured separately |
+| Audio | PipeWire stream plays; A/V offset logged ±tens of ms (presented frames, not measured at the speaker) |
+| Export promo 1080p60 | av1_vaapi 86 fps, libopenh264 (720p + NIS) 71.5 fps, libsvtav1 75 fps; untouched export vs source luma PSNR 44.3 dB, mean Y 84.93 → 85.03 |
+| VA-API AV1 decode | 255 fps (+0.13 ms upload); dav1d ~370 fps on this CPU |
+| `--list-capture` | lists the USB capture card (YUYV/MJPEG); no v4l2loopback device present |
+
+Known issues found here: `av1_vaapi` (Mesa 26, RADV NAVI32) writes a
+1920×1082 stream for a 1920×1080 export (two extra rows in every decoder);
+sizes that are multiples of 16 are exact, so auto mode only uses it there.
+openSUSE's FFmpeg has no H.264/HEVC decoders of its own (H.264 goes to
+single-threaded `libopenh264`, HEVC is missing), so those cannot use VA-API;
+Packman's FFmpeg or another distribution's has them.
+
+Not verified: NVIDIA and Intel GPUs, X11 sessions, pacing on the real screen
+(the monitor was in DPMS off during these runs, which also explains an
+earlier ~20 Hz FIFO reading), HDR sources on real content, 4K, long playback,
+actual V4L2 streaming (the capture card on this machine was not opened, by
+project rule), the UI export and capture flows by clicking. The virtual camera
+writer was not run: v4l2loopback is not installed here (only the "no device"
+path was checked). Recording: a window resize mid-recording (new file),
+A/V offset at the speaker, and long recordings were not measured. Beauty on real
+faces: no picture with faces is available on this machine (the user's own
+pictures were not used), so detection, tracking and the masks on real faces
+were not seen here; the networks themselves are checked against the CPU
+reference.
