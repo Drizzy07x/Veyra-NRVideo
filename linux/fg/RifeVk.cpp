@@ -481,7 +481,7 @@ struct RifeNet::Impl {
         }
         const bool timing = profiling && queries && begin == 0 && end == plan.steps.size();
         if (timing) {
-            vkCmdResetQueryPool(cmd, queries, 0, queryCount);
+            context->resetQueries(cmd, queries, 0, queryCount);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, 0);
         }
         for (size_t i = begin; i < end; ++i) {
@@ -586,7 +586,10 @@ bool RifeNet::readStepTimings(std::vector<double>& stepMs)
     stepMs.clear();
     std::vector<uint64_t> stamps;
     if (!m.stamps(stamps)) return false;
-    for (size_t i = 0; i + 1 < stamps.size(); ++i) stepMs.push_back(double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6);
+    // Timestamps that did not advance were not written by this run (never a real profile).
+    if (stamps.size() < 2 || stamps.back() <= stamps.front()) return false;
+    for (size_t i = 0; i + 1 < stamps.size(); ++i)
+        stepMs.push_back(stamps[i + 1] >= stamps[i] ? double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6 : 0.0);
     return true;
 }
 
@@ -596,7 +599,10 @@ bool RifeNet::pollStepTimings(std::vector<double>& stepMs)
     std::vector<uint64_t> stamps;
     if (!m.stamps(stamps, false)) return false;
     stepMs.clear();
-    for (size_t i = 0; i + 1 < stamps.size(); ++i) stepMs.push_back(double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6);
+    // Timestamps that did not advance were not written by this run (never a real profile).
+    if (stamps.size() < 2 || stamps.back() <= stamps.front()) return false;
+    for (size_t i = 0; i + 1 < stamps.size(); ++i)
+        stepMs.push_back(stamps[i + 1] >= stamps[i] ? double(stamps[i + 1] - stamps[i]) * m.timestampPeriodNs * 1e-6 : 0.0);
     return true;
 }
 

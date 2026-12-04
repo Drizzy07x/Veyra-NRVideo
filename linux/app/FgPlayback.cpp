@@ -55,7 +55,7 @@ void FgPlayback::beginSourceTiming(const gfx::CommandFrame& frame)
     sourceOpen_ = -1;
     if (!sourceQueries_ || sourcePending_[nextSource_]) return;
     sourceOpen_ = int(nextSource_);
-    vkCmdResetQueryPool(frame.cmd, sourceQueries_, nextSource_ * 2, 2);
+    gpu_->resetQueries(frame.cmd, sourceQueries_, nextSource_ * 2, 2);
     vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sourceQueries_, nextSource_ * 2);
 }
 
@@ -530,7 +530,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
             const uint32_t q = nextChunk_;
             const bool timed = chunkQueries_ && !chunkPending_[q] && measured_;
             if (timed) {
-                vkCmdResetQueryPool(frame.cmd, chunkQueries_, q * 2, 2);
+                gpu_->resetQueries(frame.cmd, chunkQueries_, q * 2, 2);
                 vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, chunkQueries_, q * 2);
             }
             if (!net.recordSteps(frame, job.step, end)) return false;

@@ -291,6 +291,8 @@ bool VulkanContext::createDevice(const ContextDesc& desc, std::string& error)
     e12.pNext = &e13;
     // 16-bit storage buffers: the frame-generation network keeps its activations in fp16.
     e11.storageBuffer16BitAccess = s11.storageBuffer16BitAccess;
+    e12.hostQueryReset = s12.hostQueryReset;
+    hostQueryReset_ = s12.hostQueryReset == VK_TRUE;
     enable.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     enable.features.shaderStorageImageReadWithoutFormat = supported.features.shaderStorageImageReadWithoutFormat;
     enable.features.shaderInt16 = supported.features.shaderInt16;
