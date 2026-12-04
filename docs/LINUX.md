@@ -196,9 +196,13 @@ Repeated pictures of a capture source are dropped (like the Windows app's
 between two equal pictures and then across a doubled step (moving content
 advanced on 30 uneven beats a second). The decoder compares each sample with
 the last kept picture on the CPU (the first plane: YUYV whole, or luma); a
-sample with no more than 1/40000 of its components off by more than 4 is a
-repeat. On the UltraSemi card with a 30 fps PS5 game, repeats differed by at
-most 2 and real pictures in more than 85000 components even when nearly still.
+sample with at most 16 components off by more than 2 is a repeat. On the
+UltraSemi card with 30 fps PS5 games, repeats never differed by more than 2.
+A nearly still scene with a small, slow animation changed only 7 components
+by more than 3 (max 4) but always 397 or more by more than 2; the first
+threshold (1/40000 of the components above 4) took those pictures for repeats
+and the animation shook (content measured 22.5 instead of 30 fps). A noisier
+card keeps every picture.
 A repeat later than 60 ms after the kept picture is kept, so stills keep
 refreshing. Kept pictures keep their capture time, so pairs span the real
 33 ms and 2X shows 60 distinct, evenly spaced pictures a second (measured:

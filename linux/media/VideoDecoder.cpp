@@ -265,12 +265,14 @@ bool VideoDecoder::isRepeat(const AVFrame* frame, double seconds)
     const size_t size = size_t(rowBytes) * size_t(rows);
     const bool comparable = kept_.size() == size && keptWidth_ == frame->width && keptHeight_ == frame->height &&
         keptFormat_ == frame->format && keptSeconds_ >= 0 && seconds > keptSeconds_;
-    // Capture noise on a repeated picture is at most +-2 per component (UltraSemi YUYV, a 30 fps
-    // PS5 game: repeats max 2, real pictures thousands of components above 4 even when nearly
-    // still). A repeat older than 60 ms is kept: stills keep refreshing at ~16 fps, and a
+    // Capture noise on a repeated picture is at most +-2 per component (UltraSemi YUYV, 30 fps
+    // PS5 games: repeats never above 2). A real picture can change very little: a nearly still
+    // scene with a small or slow animation changed only 7 components by more than 3 (max 4),
+    // but always 397 or more by more than 2. So a repeat has at most 16 components off by more
+    // than 2; a noisier card keeps every picture (safe: nothing is lost). A repeat older than 60 ms is kept: stills keep refreshing at ~16 fps, and a
     // 15-24 fps game never waits that long between pictures.
     if (comparable && seconds - keptSeconds_ < 0.060) {
-        const size_t limit = std::max<size_t>(16, size / 40000);
+        constexpr size_t limit = 16;
         size_t over = 0;
         for (int y = 0; y < rows && over <= limit; ++y) {
             const uint8_t* a = frame->data[0] + size_t(y) * size_t(frame->linesize[0]);
@@ -278,7 +280,7 @@ bool VideoDecoder::isRepeat(const AVFrame* frame, double seconds)
             uint32_t rowOver = 0;
             for (int x = 0; x < rowBytes; ++x) {
                 const int d = int(a[x]) - int(b[x]);
-                rowOver += uint32_t(d > 4 || d < -4);
+                rowOver += uint32_t(d > 2 || d < -2);
             }
             over += rowOver;
         }

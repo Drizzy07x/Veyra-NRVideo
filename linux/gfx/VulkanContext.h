@@ -150,6 +150,14 @@ public:
     // created shared by both families; images stay exclusive to the graphics queue.
     // VEYRA_ASYNC_COMPUTE=0 turns it off.
     bool hasAsyncCompute() const { return asyncQueue_ != VK_NULL_HANDLE; }
+    // Reset timestamp queries from the host, so a result reads as unavailable until the GPU
+    // wrote it (a reset recorded in a command buffer that has not run yet leaves the old or,
+    // for a new pool, undefined values readable). Command-buffer reset otherwise.
+    void resetQueries(VkCommandBuffer cmd, VkQueryPool pool, uint32_t first, uint32_t count) const
+    {
+        if (hostQueryReset_) vkResetQueryPool(device_, pool, first, count);
+        else vkCmdResetQueryPool(cmd, pool, first, count);
+    }
     // Waits for the slot's previous submission, then begins its command buffer.
     bool beginAsyncFrame(CommandFrame& frame);
     // Submits after the graphics timeline reached `waitGraphics` (0: no wait); `signalled`
@@ -198,6 +206,7 @@ private:
     std::vector<Slot> slots_;
     uint32_t asyncFamily_ = UINT32_MAX;
     VkQueue asyncQueue_ = VK_NULL_HANDLE;
+    bool hostQueryReset_ = false;
     VkSemaphore asyncTimeline_ = VK_NULL_HANDLE;
     uint64_t asyncNextValue_ = 0;
     uint32_t asyncNextSlot_ = 0;
