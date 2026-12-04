@@ -15,6 +15,7 @@
 // generation is in progress at a time (the network has one arena).
 // Everything is recorded into the caller's command buffers; no CPU waits.
 
+#include "fg/BorderGuard.h"
 #include "fg/RifeVk.h"
 #include "gfx/ComputePass.h"
 #include "gfx/VulkanContext.h"
@@ -29,6 +30,7 @@ struct InterpolatorConfig {
     uint32_t width = 0, height = 0; // picture size; the network runs at the next multiple of 64
     float cutThreshold = 0.07f;    // RifeShotChange median block error that counts as a cut
     float scale = 1.0f;            // flow scale (1, 0.5, 0.25): the network runs at multiples of 64 / scale
+    bool borderRepair = false;     // fg/BorderGuard: content entering / leaving at the screen edges
 };
 
 class FrameInterpolator {
@@ -43,6 +45,7 @@ public:
     bool initialize(gfx::VulkanContext& context, const std::string& shaderDir, const InterpolatorConfig& config, std::string& error);
     void shutdown();
     bool ready() const { return net_.ready(); }
+    bool borderRepair() const { return border_.ready(); }
     uint32_t width() const { return config_.width; }
     float scale() const { return config_.scale; }
     uint32_t height() const { return config_.height; }
@@ -92,6 +95,7 @@ private:
     gfx::VulkanContext* context_ = nullptr;
     InterpolatorConfig config_;
     RifeNet net_;
+    BorderGuard border_;
     gfx::ComputePass pack_, unpack_, shot_;
     gfx::Buffer planes_[kSlots];   // sRGB planes [3, pH, pW] per slot
     gfx::Buffer work_;             // shot-change luma pictures (2) + block errors

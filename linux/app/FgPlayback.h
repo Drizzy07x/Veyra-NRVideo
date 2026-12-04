@@ -62,6 +62,8 @@ public:
     double sourceMs() const { return sourceMs_; }
     // RIFE flow scale: 1, 0.5, 0.25, or 0 = automatic (0.5 above 720 picture lines).
     void setScale(float scale) { scale_ = scale; }
+    // Screen-edge repair (fg/BorderGuard) of generated pictures; applies from the next (re)start.
+    void setEdgeRepair(bool on) { edgeRepair_ = on; }
 
     // Seek / new stream / loop wrap / size change: drop the schedule and start new pairs.
     void reset();
@@ -156,6 +158,7 @@ private:
     double lastPts_ = 0;
 
     float scale_ = 0.0f;
+    bool edgeRepair_ = false;
     uint32_t effective_ = 0;
     double budgetMs_ = 5.0, refreshMs_ = 1000.0 / 60.0;
     std::vector<double> stepMs_;        // estimated, then measured GPU time per network step

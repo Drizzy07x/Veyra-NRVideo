@@ -294,6 +294,7 @@ int main(int argc, char** argv)
     // --fg-scale alone keeps the stored multiplier and --fg 1 really turns it off). FG flags,
     // like the effect flags, are for this run only: edits in it are not saved.
     if (fgGiven || fgScaleGiven) persist = false;
+    options.fgEdgeRepair = app::loadFgSettings().edgeRepair;
     if (exportPath.empty() || (!fgGiven && !fgScaleGiven && persist)) {
         const auto stored = app::loadFgSettings();
         if (!fgGiven) options.fgMultiplier = stored.multiplier;
