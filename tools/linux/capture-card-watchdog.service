@@ -1,0 +1,11 @@
+[Unit]
+Description=Reset the USB controller of a hung capture card
+After=systemd-journald.service
+
+[Service]
+ExecStart=/usr/local/sbin/capture-card-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

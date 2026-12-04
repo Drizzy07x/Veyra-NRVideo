@@ -16,6 +16,8 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cmath>
+#include <tuple>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -84,6 +86,41 @@ double queryNumber(const std::map<std::string, std::string>& query, const char* 
     char* end = nullptr;
     const double v = std::strtod(it->second.c_str(), &end);
     return end != it->second.c_str() && *end == '\0' && v > 0 && v < 100000 ? v : 0;
+}
+
+struct CaptureMode {
+    uint32_t width = 0, height = 0;
+    double fps = 0;
+};
+
+// The mode to use when the spec gives none. A driver's default is often its largest mode at a low
+// rate (an UltraSemi card: 2560x1600 at 30 fps, scaling and stretching a 1080p60 console). Prefer
+// the highest frame rate, then exactly 1920x1080, then the largest 16:9 mode up to 1080p, then
+// the largest other mode up to 1080p.
+CaptureMode bestMode(int fd, uint32_t pixelFormat)
+{
+    CaptureMode best;
+    auto rank = [](const CaptureMode& m) {
+        const bool fullHd = m.width == 1920 && m.height == 1080;
+        const bool wide = m.width * 9 == m.height * 16;
+        const bool fits = uint64_t(m.width) * m.height <= 1920ull * 1080;
+        return std::tuple(int(std::lround(m.fps)), fullHd, fits && wide, fits, fits ? uint64_t(m.width) * m.height : 0ull);
+    };
+    v4l2_frmsizeenum size{};
+    size.pixel_format = pixelFormat;
+    for (size.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) == 0; ++size.index) {
+        if (size.type != V4L2_FRMSIZE_TYPE_DISCRETE) return {};   // stepwise: keep the driver's choice
+        CaptureMode m{size.discrete.width, size.discrete.height, 0};
+        v4l2_frmivalenum interval{};
+        interval.pixel_format = pixelFormat;
+        interval.width = m.width;
+        interval.height = m.height;
+        for (interval.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &interval) == 0; ++interval.index)
+            if (interval.type == V4L2_FRMIVAL_TYPE_DISCRETE && interval.discrete.numerator)
+                m.fps = std::max(m.fps, double(interval.discrete.denominator) / interval.discrete.numerator);
+        if (m.fps > 0 && (best.width == 0 || rank(m) > rank(best))) best = m;
+    }
+    return best;
 }
 
 std::map<std::string, std::string> parseQuery(const std::string& spec, std::string& path)
@@ -238,6 +275,12 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     xioctl(fd_, VIDIOC_G_FMT, &fmt);
     fmt.fmt.pix.pixelformat = chosen;
+    const bool sizeGiven = queryNumber(query, "width") >= 1 || queryNumber(query, "height") >= 1;
+    const CaptureMode best = sizeGiven ? CaptureMode{} : bestMode(fd_, chosen);
+    if (best.width) {
+        fmt.fmt.pix.width = best.width;
+        fmt.fmt.pix.height = best.height;
+    }
     if (const double w = queryNumber(query, "width"); w >= 1) fmt.fmt.pix.width = uint32_t(w);
     if (const double h = queryNumber(query, "height"); h >= 1) fmt.fmt.pix.height = uint32_t(h);
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
@@ -257,7 +300,9 @@ bool V4l2Capture::open(const std::string& spec, std::string& error)
 
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (const double fps = queryNumber(query, "fps"); fps > 0) {
+    double fps = queryNumber(query, "fps");
+    if (fps <= 0 && best.width && best.width == width_ && best.height == height_) fps = best.fps;
+    if (fps > 0) {
         parm.parm.capture.timeperframe = {1000, uint32_t(fps * 1000)};
         xioctl(fd_, VIDIOC_S_PARM, &parm);
     }
