@@ -190,6 +190,25 @@ frame or two, then nothing) is restarted after 0.6 s of silence. Measured
 with an xHCI rebind of the card's controller: picture back 1.4 s after the
 rebind and steady after 3.5 s (before: 6-8 s).
 
+Repeated pictures of a capture source are dropped (like the Windows app's
+"remove duplicate frames", automatic mode): a game locked to 30 fps behind a
+60 Hz capture sends every picture twice, so frame generation interpolated
+between two equal pictures and then across a doubled step (moving content
+advanced on 30 uneven beats a second). The decoder compares each sample with
+the last kept picture on the CPU (the first plane: YUYV whole, or luma); a
+sample with no more than 1/40000 of its components off by more than 4 is a
+repeat. On the UltraSemi card with a 30 fps PS5 game, repeats differed by at
+most 2 and real pictures in more than 85000 components even when nearly still.
+A repeat later than 60 ms after the kept picture is kept, so stills keep
+refreshing. Kept pictures keep their capture time, so pairs span the real
+33 ms and 2X shows 60 distinct, evenly spaced pictures a second (measured:
+30 source + 30 generated per second, late 1 in 4000). The display delay rises
+by half a content period with frame generation (22 -> 33 ms at 30 fps: the
+in-between picture needs the next real one). `VEYRA_CAPTURE_DEDUP=0` keeps
+repeats. Filling 120 Hz from 30 fps (4X, 90 generated pictures a second) does
+not fit an RX 7700 at 1080p: rife_v4.26 9.5 ms and rife_v4.22_lite 9.8 ms per
+picture at flow scale 0.5, 7.5 ms at 0.25.
+
 Sound of a capture device: a USB capture card exposes its HDMI audio as a
 separate sound card on the same USB device. Veyra finds it through sysfs (the
 video node's USB device, its sound card, the PipeWire source of that card)

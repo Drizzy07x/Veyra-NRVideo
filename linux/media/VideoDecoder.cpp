@@ -2,6 +2,7 @@
 #include "media/V4l2Capture.h"
 
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <string_view>
 #include <thread>
@@ -149,6 +150,11 @@ bool VideoDecoder::open(const std::string& path, std::string& error)
         streamColor_ = {};
         streamColor_.preserveSdrCodeValues = true; // like MediaFileSource for desktop SDR
         captureEpoch_ = -1;
+        const char* dedup = std::getenv("VEYRA_CAPTURE_DEDUP");
+        dropRepeats_ = !(dedup && std::string_view(dedup) == "0");
+        kept_.clear();
+        keptSeconds_ = repeatsLogged_ = -1;
+        repeatsSkipped_ = picturesKept_ = 0;
         return true;
     }
     int r = avformat_open_input(&format_, path.c_str(), nullptr, nullptr);
@@ -250,12 +256,64 @@ void VideoDecoder::close()
     frameIndex_ = 0;
 }
 
+bool VideoDecoder::isRepeat(const AVFrame* frame, double seconds)
+{
+    if (!dropRepeats_ || !frame->data[0]) return false;
+    // The first plane holds the whole picture (YUYV) or its luma (NV12, decoded MJPEG).
+    const int rowBytes = frame->format == AV_PIX_FMT_YUYV422 ? frame->width * 2 : frame->width;
+    const int rows = frame->height;
+    const size_t size = size_t(rowBytes) * size_t(rows);
+    const bool comparable = kept_.size() == size && keptWidth_ == frame->width && keptHeight_ == frame->height &&
+        keptFormat_ == frame->format && keptSeconds_ >= 0 && seconds > keptSeconds_;
+    // Capture noise on a repeated picture is at most +-2 per component (UltraSemi YUYV, a 30 fps
+    // PS5 game: repeats max 2, real pictures thousands of components above 4 even when nearly
+    // still). A repeat older than 60 ms is kept: stills keep refreshing at ~16 fps, and a
+    // 15-24 fps game never waits that long between pictures.
+    if (comparable && seconds - keptSeconds_ < 0.060) {
+        const size_t limit = std::max<size_t>(16, size / 40000);
+        size_t over = 0;
+        for (int y = 0; y < rows && over <= limit; ++y) {
+            const uint8_t* a = frame->data[0] + size_t(y) * size_t(frame->linesize[0]);
+            const uint8_t* b = kept_.data() + size_t(y) * size_t(rowBytes);
+            uint32_t rowOver = 0;
+            for (int x = 0; x < rowBytes; ++x) {
+                const int d = int(a[x]) - int(b[x]);
+                rowOver += uint32_t(d > 4 || d < -4);
+            }
+            over += rowOver;
+        }
+        if (over <= limit) {
+            ++repeatsSkipped_;
+            return true;
+        }
+    }
+    kept_.resize(size);
+    for (int y = 0; y < rows; ++y)
+        std::memcpy(kept_.data() + size_t(y) * size_t(rowBytes), frame->data[0] + size_t(y) * size_t(frame->linesize[0]), size_t(rowBytes));
+    keptWidth_ = frame->width;
+    keptHeight_ = frame->height;
+    keptFormat_ = frame->format;
+    keptSeconds_ = seconds;
+    ++picturesKept_;
+    // Every 10 s while repeats are dropped: the content rate behind the capture rate.
+    if (repeatsLogged_ < 0) repeatsLogged_ = seconds;
+    if (seconds - repeatsLogged_ >= 10.0) {
+        if (repeatsSkipped_)
+            log::info(kComponent, std::format("capture: content {:.1f} fps, {} repeated pictures skipped",
+                double(picturesKept_) / (seconds - repeatsLogged_), repeatsSkipped_));
+        repeatsLogged_ = seconds;
+        repeatsSkipped_ = picturesKept_ = 0;
+    }
+    return false;
+}
+
 void VideoDecoder::reopenCapture()
 {
     std::string error;
     const bool wasDown = captureDown_;
     captureDown_ = !capture_->open(capturePath_, error);
     freshFrames_ = 0;
+    keptSeconds_ = -1;   // the next picture starts a new comparison
     if (captureDown_) {
         // Logged once per outage (and every ~30 s), not at every retry.
         if (!wasDown || ++reopenFailures_ % 60 == 0) log::warn(kComponent, "capture: reopen failed: " + error);
@@ -279,7 +337,7 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
         // A card just reset often sends a frame or two and then nothing until streaming
         // restarts: while the stream is fresh, 0.6 s of silence restarts it.
         const bool fresh = freshFrames_ > 0 && freshFrames_ < 120;   // not before the first frame (no signal)
-        for (int attempt = 0; attempt < (fresh ? 3 : 10); ++attempt) {
+        for (int attempt = 0; attempt < (fresh ? 3 : 10);) {
             AVFrame* raw = nullptr;
             double seconds = 0;
             const auto r = capture_->read(raw, seconds, 200);
@@ -287,8 +345,9 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
                 deviceError = true;
                 break;
             }
-            if (r == V4l2Capture::Result::Timeout) continue; // no signal yet / dropped buffer
+            if (r == V4l2Capture::Result::Timeout) { ++attempt; continue; } // no signal yet / dropped buffer
             FramePtr frame(raw);
+            if (isRepeat(frame.get(), seconds)) continue;   // not silence: the picture arrived before
             out.dequeued = std::chrono::steady_clock::now();
             if (captureEpoch_ < 0) captureEpoch_ = seconds;
             // Capture timestamps relative to the first frame; never fabricated.
