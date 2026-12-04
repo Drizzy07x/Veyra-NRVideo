@@ -20,6 +20,7 @@
 #include "gfx/VulkanContext.h"
 #include "media/AudioDecoder.h"
 #include "media/AudioOutput.h"
+#include "media/CaptureAudio.h"
 #include "media/VideoDecoder.h"
 
 #include <atomic>
@@ -176,6 +177,7 @@ private:
     // Audio: own demuxer + decode thread, PipeWire output, master clock while it plays.
     media::AudioDecoder audioDecoder_;
     media::AudioOutput audioOut_;
+    media::CaptureAudio captureAudio_;   // live capture: the card's own sound
     std::thread audioThread_;
     std::mutex audioMutex_;
     std::condition_variable audioWake_;
@@ -227,6 +229,8 @@ private:
     uint64_t shown_ = 0, presents_ = 0;
     std::atomic<uint64_t> dropped_{0};
     std::function<void()> frameQueued_;   // guarded by queueMutex_
+    double captureSoundSeconds_ = 0;      // live: capture -> queued, smoothed (sound delay)
+    void updateCaptureSoundDelay(double captureSeconds);
     double captureOffset_ = -1;           // live: arrival - driver timestamp, smoothed (s)   // also counted on the decode thread
     uint64_t shownWindow_ = 0, presentsWindow_ = 0;
     Clock::time_point statsTime_ = Clock::now();

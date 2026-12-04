@@ -71,6 +71,7 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
     // Before the decode thread starts: it reads live() at once.
     simulateLive_ = !info.live && std::getenv("VEYRA_SIMULATE_LIVE") != nullptr;
     lastArrival_ = -1;
+    captureSoundSeconds_ = 0;
     captureOffset_ = -1;
     fg_.forgetShown();   // the last picture belongs to the previous input
     if (options_.audio && !live()) {
@@ -85,6 +86,19 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
             log::warn(kComponent, "audio disabled: " + audioError);
         } else {
             log::info(kComponent, "no audio stream");
+        }
+    } else if (options_.audio && decoder_.info().live) {
+        // A capture card's sound: forwarded with a ~5 ms quantum, queued as long as the picture's
+        // delay (tick() keeps that up to date) so they stay in step.
+        std::string audioError;
+        if (audioOut_.open(media::CaptureAudio::kRate, media::CaptureAudio::kChannels, "Capture sound", audioError, 256) &&
+            captureAudio_.open(options_.path, audioOut_, audioError)) {
+            audioOut_.setVolume(muted_ ? 0.0f : options_.volume);
+        } else {
+            captureAudio_.close();
+            audioOut_.close();
+            if (!audioError.empty()) log::warn(kComponent, "capture sound disabled: " + audioError);
+            else log::info(kComponent, "capture device has no sound card of its own");
         }
     }
     // After the audio setup: the decode thread reads audioActive_ (seekAudio on a loop wrap).
@@ -157,7 +171,8 @@ std::string PlaybackEngine::mediaDescription() const
     if (options_.path.empty()) return {};
     const auto& info = decoder_.info();
     std::string text = std::format("{}x{} {} {:.3f} fps {}", info.width, info.height, info.codec, info.fps, info.pixelFormat);
-    text += audioActive_ ? " | " + audioDecoder_.description() : " | no audio";
+    text += audioActive_ ? " | " + audioDecoder_.description()
+        : captureAudio_.isOpen() ? " | " + captureAudio_.description() : " | no audio";
     return text;
 }
 
@@ -165,7 +180,7 @@ void PlaybackEngine::setPaused(bool paused)
 {
     if (paused == paused_ || options_.path.empty()) return;
     paused_ = paused;
-    if (audioActive_) audioOut_.setPaused(paused_);
+    if (audioActive_ || captureAudio_.isOpen()) audioOut_.setPaused(paused_);
     if (!paused_) clockStarted_ = false; // PauseResume: re-anchor the clock
     displayDirty_ = true;
     requestRender();
@@ -208,6 +223,7 @@ void PlaybackEngine::stopDecoder()
     stop_ = true;
     queueSpace_.notify_all();
     audioWake_.notify_all();
+    captureAudio_.close();   // before the output it feeds
     audioOut_.close(); // wakes a blocked write
     if (decodeThread_.joinable()) decodeThread_.join();
     if (audioThread_.joinable()) audioThread_.join();
@@ -585,6 +601,7 @@ void PlaybackEngine::record(const gfx::CommandFrame& frame, gfx::Image& display)
         pending_.reset();
         if (live() && next.captured.time_since_epoch().count() > 0 && next.arrival >= next.captured) {
             latencyCaptureMs_ += std::chrono::duration<double, std::milli>(next.arrival - next.captured).count();
+            updateCaptureSoundDelay(std::chrono::duration<double>(next.arrival - next.captured).count());
             latencyDriverMs_ += std::chrono::duration<double, std::milli>(next.dequeued - next.captured).count();
             latencyQueueMs_ += std::chrono::duration<double, std::milli>(now - next.arrival).count();
             ++latencyCount_;
@@ -710,6 +727,18 @@ std::string PlaybackEngine::frameGenerationStatus() const
     return text;
 }
 
+void PlaybackEngine::updateCaptureSoundDelay(double captureSeconds)
+{
+    if (!captureAudio_.isOpen()) return;
+    // The picture reaches the screen after the USB transfer (driver timestamp -> queued), about
+    // half a refresh until it is recorded, the frame generation delay and one refresh to be
+    // presented; the sound path (two ~5 ms PipeWire quanta plus the card's) is about 10 ms.
+    captureSoundSeconds_ = captureSoundSeconds_ <= 0 ? captureSeconds : 0.95 * captureSoundSeconds_ + 0.05 * captureSeconds;
+    const double refresh = fg_.refreshSeconds();
+    const double picture = captureSoundSeconds_ + 1.5 * refresh + (fgActive() ? liveDelay_ : 0.0);
+    captureAudio_.setDelay(std::max(0.0, picture - 0.010));
+}
+
 double PlaybackEngine::fgClock(Clock::time_point now)
 {
     if (live()) return std::chrono::duration<double>(now - started_).count() - liveDelay_;
@@ -748,6 +777,7 @@ bool PlaybackEngine::ingestPending(const gfx::CommandFrame& frame, Clock::time_p
         lastArrival_ = arrival;
         if (next.captured.time_since_epoch().count() > 0 && next.arrival >= next.captured) {
             latencyCaptureMs_ += std::chrono::duration<double, std::milli>(next.arrival - next.captured).count();
+            updateCaptureSoundDelay(std::chrono::duration<double>(next.arrival - next.captured).count());
             latencyDriverMs_ += std::chrono::duration<double, std::milli>(next.dequeued - next.captured).count();
             latencyQueueMs_ += std::chrono::duration<double, std::milli>(now - next.arrival).count();
             ++latencyCount_;

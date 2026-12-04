@@ -36,7 +36,7 @@ std::once_flag gInit;
 
 AudioOutput::~AudioOutput() { close(); }
 
-bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error)
+bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames)
 {
     close();
     std::call_once(gInit, [] { pw_init(nullptr, nullptr); });
@@ -52,7 +52,7 @@ bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& medi
         PW_KEY_MEDIA_ROLE, "Movie", PW_KEY_APP_NAME, "Veyra", PW_KEY_APP_ICON_NAME, "io.github.veyra.Veyra",
         PW_KEY_MEDIA_NAME, mediaName.c_str(), nullptr);
     // ~20 ms quantum hint; the graph decides.
-    pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", std::max(256u, rate / 50), rate);
+    pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", latencyFrames ? latencyFrames : std::max(256u, rate / 50), rate);
     stream_ = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), "Veyra playback", props, &kEvents, this);
     if (!stream_) {
         error = "pw_stream_new_simple failed (is PipeWire running?)";
@@ -116,6 +116,32 @@ bool AudioOutput::write(std::vector<float> samples, double pts, uint64_t generat
     queuedFrames_ += frames;
     blocks_.push_back({std::move(samples), 0, pts});
     return true;
+}
+
+void AudioOutput::pushLive(const float* interleaved, size_t frames, double keepSeconds)
+{
+    if (!frames || !channels_) return;
+    std::lock_guard lock(mutex_);
+    if (closing_) return;
+    const size_t keep = size_t(std::max(0.0, keepSeconds) * rate_);
+    const size_t tolerance = rate_ / 100;   // 10 ms
+    if (queuedFrames_ + frames + tolerance < keep) {
+        // Below the delay (start, or the picture fell further behind): silence fills the gap.
+        const size_t gap = keep - queuedFrames_ - frames;
+        blocks_.push_back({std::vector<float>(gap * channels_, 0.0f), 0, 0.0});
+        queuedFrames_ += gap;
+    }
+    blocks_.push_back({std::vector<float>(interleaved, interleaved + frames * channels_), 0, 0.0});
+    queuedFrames_ += frames;
+    // Above it (PipeWire's clocks drift, or the delay shrank): drop the oldest samples.
+    while (queuedFrames_ > keep + tolerance + frames && !blocks_.empty()) {
+        Block& front = blocks_.front();
+        const size_t available = (front.samples.size() - front.position) / channels_;
+        const size_t drop = std::min(available, queuedFrames_ - keep);
+        front.position += drop * channels_;
+        queuedFrames_ -= drop;
+        if (front.position >= front.samples.size()) blocks_.pop_front();
+    }
 }
 
 uint64_t AudioOutput::flush()

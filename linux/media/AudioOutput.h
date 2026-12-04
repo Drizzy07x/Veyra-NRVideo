@@ -43,13 +43,18 @@ public:
     AudioOutput(const AudioOutput&) = delete;
     AudioOutput& operator=(const AudioOutput&) = delete;
 
-    bool open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error);
+    // latencyFrames: the graph quantum asked for (0: ~20 ms; live sound asks for less).
+    bool open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames = 0);
     void close();
     bool isOpen() const { return stream_ != nullptr; }
 
     // Blocks while the queue is full. Returns false when `generation` is no
     // longer current (a flush happened) or the output is closing.
     bool write(std::vector<float> samples, double pts, uint64_t generation);
+    // Live sound (CaptureAudio, on its PipeWire thread): never blocks. Keeps about `keepSeconds`
+    // queued: older samples are dropped above it and silence is added below it (each beyond
+    // 10 ms of tolerance), so the sound follows a delayed picture.
+    void pushLive(const float* interleaved, size_t frames, double keepSeconds);
     // Drops everything queued; writes must then carry the returned generation.
     uint64_t flush();
     uint64_t generation() const;

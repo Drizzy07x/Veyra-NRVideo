@@ -184,6 +184,16 @@ but a finished frame replaces a queued one instead of waiting behind it);
 console in rest mode) is restarted every 6 s until frames come back, so the
 picture returns when the source wakes without reopening Veyra.
 
+Sound of a capture device: a USB capture card exposes its HDMI audio as a
+separate sound card on the same USB device. Veyra finds it through sysfs (the
+video node's USB device, its sound card, the PipeWire source of that card)
+and forwards it to its playback stream with ~5 ms PipeWire quanta, so volume,
+mute and recording apply to it. The sound is queued as long as the picture
+takes to reach the screen (USB transfer, half a refresh, the frame
+generation delay, one refresh to present, minus ~10 ms of sound path), so the
+two stay in step; older samples are dropped above that and silence fills
+below it, with 10 ms of tolerance.
+
 Without `width`/`height` in the spec (opening a device from the panel), the
 mode is chosen from the device's list: highest frame rate first, then exactly
 1920x1080, then the largest 16:9 mode up to 1080p. The UltraSemi card's
