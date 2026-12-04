@@ -14,6 +14,7 @@
 #include <memory>
 #include <chrono>
 #include <string>
+#include <vector>
 
 struct AVBufferRef;
 struct AVCodec;
@@ -98,6 +99,17 @@ private:
     uint32_t reopenFailures_ = 0;
     uint32_t freshFrames_ = 120;   // frames since a restart (counted to 120: then settled)
     void reopenCapture();
+
+    // Repeated pictures of a live source (a 30 fps game behind a 60 Hz capture shows each
+    // picture twice): dropped, so frame generation pairs real pictures at their real interval
+    // instead of interpolating between two equal ones and then across a doubled step.
+    bool isRepeat(const AVFrame* frame, double seconds);
+    bool dropRepeats_ = true;      // VEYRA_CAPTURE_DEDUP=0 keeps them
+    std::vector<uint8_t> kept_;    // first plane of the last kept picture
+    int keptWidth_ = 0, keptHeight_ = 0, keptFormat_ = -1;
+    double keptSeconds_ = -1;
+    uint64_t repeatsSkipped_ = 0, picturesKept_ = 0;
+    double repeatsLogged_ = -1;
 };
 
 } // namespace veyra::lnx::media
