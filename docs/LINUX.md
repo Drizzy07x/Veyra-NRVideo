@@ -180,9 +180,15 @@ SMAA T2x, NIS, pack) measured 1.2 ms of GPU per source picture.
 On Wayland a capture source presents without the vsync wait by default
 (mailbox: the compositor never tears and still paces Qt Quick to the refresh,
 but a finished frame replaces a queued one instead of waiting behind it);
-`--vsync` keeps FIFO. A capture stream that delivers nothing for 6 s (a
-console in rest mode) is restarted every 6 s until frames come back, so the
-picture returns when the source wakes without reopening Veyra.
+`--vsync` keeps FIFO. A capture stream that delivers nothing for 2 s (a
+console in rest mode, a card that stopped sending) is restarted, then every
+6 s until frames come back, so the picture returns when the source wakes
+without reopening Veyra. A device error restarts it at once; while the node
+is gone (a reset or re-plug) the open is retried twice a second, and a stream
+that stalls within its first 120 frames (a card just reset often sends a
+frame or two, then nothing) is restarted after 0.6 s of silence. Measured
+with an xHCI rebind of the card's controller: picture back 1.4 s after the
+rebind and steady after 3.5 s (before: 6-8 s).
 
 Sound of a capture device: a USB capture card exposes its HDMI audio as a
 separate sound card on the same USB device. Veyra finds it through sysfs (the
@@ -192,7 +198,10 @@ mute and recording apply to it. The sound is queued as long as the picture
 takes to reach the screen (USB transfer, half a refresh, the frame
 generation delay, one refresh to present, minus ~10 ms of sound path), so the
 two stay in step; older samples are dropped above that and silence fills
-below it, with 10 ms of tolerance.
+below it, with 10 ms of tolerance. When no sound arrives for 1 s (the card was
+reset or re-plugged: its PipeWire source is a new node), the stream
+reconnects to the card's new source, retried every second; measured 0.6 s
+after the picture came back.
 
 Without `width`/`height` in the spec (opening a device from the panel), the
 mode is chosen from the device's list: highest frame rate first, then exactly
@@ -205,8 +214,8 @@ queries time out with -110, then VIDIOC_S_FMT fails with EIO) until it is
 replugged; rebinding its xHCI controller revives it.
 `tools/linux/capture-card-watchdog.sh` does that automatically when the
 kernel reports the hang (install it with the .service next to it, as root;
-`CARD=vendor:product` selects the card, at most one reset a minute); Veyra's
-6 s stream restart then picks the picture up again.
+`CARD=vendor:product` selects the card, at most one reset a minute); Veyra
+then picks the picture and the sound up again by itself.
 
 A UltraSemi USB3 card (345f:2131) that the kernel had autosuspended after a
 night without signal no longer answered at all (descriptor reads timed out,
