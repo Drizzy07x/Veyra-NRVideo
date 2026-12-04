@@ -176,6 +176,7 @@ add_library(veyra_linux_core STATIC
   media/VideoDecoder.cpp
   media/AudioDecoder.cpp
   media/AudioOutput.cpp
+  media/CaptureAudio.cpp
   media/V4l2Capture.cpp
   media/VideoEncoder.cpp
   engine/YuvIngest.cpp
