@@ -94,6 +94,10 @@ private:
     double captureEpoch_ = -1;
     std::string capturePath_;
     uint32_t silentPeriods_ = 0;   // consecutive 2 s periods without a capture frame
+    bool captureDown_ = false;     // the last reopen failed: retried twice a second
+    uint32_t reopenFailures_ = 0;
+    uint32_t freshFrames_ = 120;   // frames since a restart (counted to 120: then settled)
+    void reopenCapture();
 };
 
 } // namespace veyra::lnx::media

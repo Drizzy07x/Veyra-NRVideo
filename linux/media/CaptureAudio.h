@@ -4,10 +4,13 @@
 // card on the same USB device; this finds that card's PipeWire source (through sysfs: the
 // video node's USB device -> its sound card -> the source with that api.alsa.card) and
 // forwards it to an AudioOutput with a small, adjustable queue (setDelay: keep the sound in
-// step with a picture shown later, e.g. behind frame generation).
+// step with a picture shown later, e.g. behind frame generation). When the card drops off the
+// bus and comes back, maintain() connects to its new source.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 struct pw_thread_loop;
@@ -30,14 +33,27 @@ public:
     // error when the device has no sound card of its own.
     bool open(const std::string& videoDevice, AudioOutput& output, std::string& error);
     void close();
-    bool isOpen() const { return stream_ != nullptr; }
+    // Opened (and not closed): the sound is forwarded, or will be again once it reconnects.
+    bool isOpen() const { return wanted_.load(std::memory_order_relaxed); }
+    // From one thread (not the PipeWire one): reconnect when no sound arrived for a second
+    // (the card was reset or re-plugged; its source node is new). Rate-limited, cheap otherwise.
+    void maintain();
     // Sound queued before it plays, seconds (the picture's delay behind the capture).
     void setDelay(double seconds) { delay_.store(seconds, std::memory_order_relaxed); }
-    const std::string& description() const { return description_; }
+    std::string description() const;
 
     void process();   // realtime callback (public for the C trampoline)
 
 private:
+    bool connect(std::string& error);
+    void disconnect();
+
+    std::string device_;
+    std::atomic<bool> wanted_{false};
+    std::atomic<int64_t> lastData_{0};   // steady_clock ticks of the last sound received
+    std::chrono::steady_clock::time_point lastAttempt_{};
+    bool lostLogged_ = false;
+    mutable std::mutex descriptionMutex_;
     pw_thread_loop* loop_ = nullptr;
     pw_stream* stream_ = nullptr;
     void* listener_ = nullptr;   // spa_hook storage

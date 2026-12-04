@@ -223,9 +223,9 @@ void PlaybackEngine::stopDecoder()
     stop_ = true;
     queueSpace_.notify_all();
     audioWake_.notify_all();
+    if (decodeThread_.joinable()) decodeThread_.join();   // it reconnects the capture sound
     captureAudio_.close();   // before the output it feeds
     audioOut_.close(); // wakes a blocked write
-    if (decodeThread_.joinable()) decodeThread_.join();
     if (audioThread_.joinable()) audioThread_.join();
 }
 
@@ -261,6 +261,7 @@ void PlaybackEngine::decodeLoop()
             markDiscontinuity = false;
             continue;
         }
+        captureAudio_.maintain();   // the card's sound reconnects after a reset or re-plug
         media::DecodedFrame frame;
         const auto r = decoder_.next(frame);
         if (simulateLive_ && r == media::VideoDecoder::Result::Frame)

@@ -1,8 +1,10 @@
 #include "media/VideoDecoder.h"
 #include "media/V4l2Capture.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <string_view>
+#include <thread>
 
 #include "common/Log.h"
 #include "veyra/pipeline/ColorMetadata.h"
@@ -141,6 +143,9 @@ bool VideoDecoder::open(const std::string& path, std::string& error)
         info_.live = true;
         capturePath_ = path;
         silentPeriods_ = 0;
+        captureDown_ = false;
+        reopenFailures_ = 0;
+        freshFrames_ = 120;   // the first stream: no signal yet is normal, not a stall
         streamColor_ = {};
         streamColor_.preserveSdrCodeValues = true; // like MediaFileSource for desktop SDR
         captureEpoch_ = -1;
@@ -245,15 +250,41 @@ void VideoDecoder::close()
     frameIndex_ = 0;
 }
 
+void VideoDecoder::reopenCapture()
+{
+    std::string error;
+    const bool wasDown = captureDown_;
+    captureDown_ = !capture_->open(capturePath_, error);
+    freshFrames_ = 0;
+    if (captureDown_) {
+        // Logged once per outage (and every ~30 s), not at every retry.
+        if (!wasDown || ++reopenFailures_ % 60 == 0) log::warn(kComponent, "capture: reopen failed: " + error);
+    } else {
+        if (wasDown) log::info(kComponent, "capture: device back");
+        reopenFailures_ = 0;
+    }
+}
+
 VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
 {
     if (capture_) {
-        for (int attempt = 0; attempt < 10; ++attempt) {
+        if (captureDown_) {
+            // The device went away (a reset or re-plug: the node comes back within a few
+            // seconds) or would not start: try again twice a second instead of every 6 s.
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            reopenCapture();
+            return Result::Error;
+        }
+        bool deviceError = false;
+        // A card just reset often sends a frame or two and then nothing until streaming
+        // restarts: while the stream is fresh, 0.6 s of silence restarts it.
+        const bool fresh = freshFrames_ > 0 && freshFrames_ < 120;   // not before the first frame (no signal)
+        for (int attempt = 0; attempt < (fresh ? 3 : 10); ++attempt) {
             AVFrame* raw = nullptr;
             double seconds = 0;
             const auto r = capture_->read(raw, seconds, 200);
             if (r == V4l2Capture::Result::Error) {
-                silentPeriods_ = std::max(silentPeriods_, 2u);   // a device error: restart sooner
+                deviceError = true;
                 break;
             }
             if (r == V4l2Capture::Result::Timeout) continue; // no signal yet / dropped buffer
@@ -270,17 +301,28 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
             out.ptsKnown = true;
             if (silentPeriods_ > 0) log::info(kComponent, "capture: frames again");
             silentPeriods_ = 0;
+            if (freshFrames_ < 120) ++freshFrames_;
             return Result::Frame;
         }
-        ++silentPeriods_;
-        if (silentPeriods_ == 1 || silentPeriods_ % 30 == 0)
-            log::warn(kComponent, std::format("capture: no frame for {} s (no signal?)", silentPeriods_ * 2));
+        if (fresh && !deviceError && silentPeriods_ == 0) {
+            log::info(kComponent, "capture: stream stopped right after starting; restarting it");
+            reopenCapture();
+            return Result::Error;
+        }
+        if (!deviceError) {
+            ++silentPeriods_;
+            if (silentPeriods_ == 1 || silentPeriods_ % 30 == 0)
+                log::warn(kComponent, std::format("capture: no frame for {} s (no signal?)", silentPeriods_ * 2));
+        } else if (silentPeriods_ == 0) {
+            silentPeriods_ = 1;
+        }
         // Some capture cards keep a stream silent after the source sleeps and wakes (a console
-        // leaving rest mode): restart streaming every 6 s while nothing arrives.
-        if (silentPeriods_ % 3 == 0) {
-            std::string error;
+        // leaving rest mode) or stop sending without an error: restart streaming after 2 s of
+        // silence, then every 6 s while nothing arrives; at once on a device error. A card that
+        // hangs fails the restart (a UVC timeout), which the watchdog answers with a USB reset.
+        if (deviceError || silentPeriods_ == 1 || silentPeriods_ % 3 == 0) {
             log::info(kComponent, "capture: restarting the stream");
-            if (!capture_->open(capturePath_, error)) log::warn(kComponent, "capture: reopen failed: " + error);
+            reopenCapture();
         }
         return Result::Error;
     }

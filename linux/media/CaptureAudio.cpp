@@ -142,14 +142,55 @@ bool CaptureAudio::open(const std::string& videoDevice, AudioOutput& output, std
 {
     close();
     error.clear();
+    device_ = videoDevice;
+    output_ = &output;
+    if (!connect(error)) {
+        output_ = nullptr;
+        return false;
+    }
+    wanted_ = true;
+    return true;
+}
+
+void CaptureAudio::close()
+{
+    wanted_ = false;
+    disconnect();
+    output_ = nullptr;
+}
+
+std::string CaptureAudio::description() const
+{
+    std::lock_guard lock(descriptionMutex_);
+    return description_;
+}
+
+void CaptureAudio::maintain()
+{
+    if (!wanted_.load(std::memory_order_relaxed)) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(lastData_.load(std::memory_order_relaxed)));
+    if (stream_ && now - last < std::chrono::seconds(1)) return;
+    if (now - lastAttempt_ < std::chrono::seconds(1)) return;
+    lastAttempt_ = now;
+    if (!lostLogged_) log::warn(kComponent, "no sound from the capture card for 1 s; reconnecting");
+    lostLogged_ = true;
+    disconnect();
+    std::string error;
+    if (connect(error)) lostLogged_ = false;
+    else log::trace(kComponent, "reconnect: " + (error.empty() ? std::string("no sound card yet") : error));
+}
+
+bool CaptureAudio::connect(std::string& error)
+{
     std::string cardId;
-    const int card = soundCardOf(videoDevice, cardId);
+    const int card = soundCardOf(device_, cardId);
     if (card < 0) return false;   // no sound card on that USB device
     std::call_once(gInit, [] { pw_init(nullptr, nullptr); });
     loop_ = pw_thread_loop_new("veyra-capture-audio", nullptr);
     if (!loop_ || pw_thread_loop_start(loop_) < 0) {
         error = "pw_thread_loop failed";
-        close();
+        disconnect();
         return false;
     }
     SourceLookup lookup;
@@ -157,10 +198,9 @@ bool CaptureAudio::open(const std::string& videoDevice, AudioOutput& output, std
     lookup.cardId = cardId;
     if (!findSource(loop_, lookup) || lookup.nodeName.empty()) {
         error = std::format("no PipeWire source for ALSA card {} (is PipeWire running?)", card);
-        close();
+        disconnect();
         return false;
     }
-    output_ = &output;
     pw_properties* props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, "Veyra", PW_KEY_APP_ICON_NAME, "io.github.veyra.Veyra",
         PW_KEY_TARGET_OBJECT, lookup.nodeName.c_str(), "node.dont-reconnect", "true", nullptr);
@@ -170,7 +210,7 @@ bool CaptureAudio::open(const std::string& videoDevice, AudioOutput& output, std
     if (!stream_) {
         pw_thread_loop_unlock(loop_);
         error = "pw_stream_new_simple failed";
-        close();
+        disconnect();
         return false;
     }
     uint8_t buffer[1024];
@@ -187,22 +227,25 @@ bool CaptureAudio::open(const std::string& videoDevice, AudioOutput& output, std
     pw_thread_loop_unlock(loop_);
     if (r < 0) {
         error = std::format("pw_stream_connect: {}", spa_strerror(r));
-        close();
+        disconnect();
         return false;
     }
-    description_ = lookup.description;
+    lastData_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    {
+        std::lock_guard lock(descriptionMutex_);
+        description_ = lookup.description;
+    }
     log::info(kComponent, std::format("{} (ALSA card {}) -> playback, {} Hz x{}", description_, card, kRate, kChannels));
     return true;
 }
 
-void CaptureAudio::close()
+void CaptureAudio::disconnect()
 {
     if (loop_) pw_thread_loop_stop(loop_);
     if (stream_) pw_stream_destroy(stream_);
     if (loop_) pw_thread_loop_destroy(loop_);
     stream_ = nullptr;
     loop_ = nullptr;
-    output_ = nullptr;
 }
 
 void CaptureAudio::process()
@@ -214,9 +257,11 @@ void CaptureAudio::process()
         const uint32_t offset = std::min(d.chunk->offset, d.maxsize);
         const uint32_t size = std::min(d.chunk->size, d.maxsize - offset);
         const size_t frames = size / (sizeof(float) * kChannels);
-        if (frames)
+        if (frames) {
+            lastData_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
             output_->pushLive(reinterpret_cast<const float*>(static_cast<const uint8_t*>(d.data) + offset), frames,
                 delay_.load(std::memory_order_relaxed));
+        }
     }
     pw_stream_queue_buffer(stream_, b);
 }
