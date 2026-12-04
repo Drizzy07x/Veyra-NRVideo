@@ -52,6 +52,7 @@ struct PlayerOptions {
     std::string virtualCameraDevice;
     uint32_t fgMultiplier = 1;   // frame generation (RIFE) for file playback: 2 or 3, 1 = off
     float fgScale = 0.0f;        // RIFE flow scale; 0 = automatic (FgPlayback)
+    bool fgEdgeRepair = false;   // fg/BorderGuard on generated pictures
 };
 
 class PlaybackEngine {

@@ -158,7 +158,8 @@ endif()
 foreach(shader IN ITEMS RifeNetEltwise RifeNetResize RifeNetGridSample)
   veyra_add_spirv_shader(${shader} ${VEYRA_RIFE_FLAGS})
 endforeach()
-foreach(shader IN ITEMS RifeFramePack RifeFrameUnpack RifeShotChange)
+foreach(shader IN ITEMS RifeFramePack RifeFrameUnpack RifeShotChange
+    FgBorderLuma FgBorderFlow FgBorderEdgeVel FgBorderSplat FgBorderResolve)
   veyra_add_spirv_shader(${shader})
 endforeach()
 add_custom_target(veyra_linux_shaders ALL DEPENDS ${VEYRA_SPIRV_OUTPUTS})
@@ -191,6 +192,7 @@ add_library(veyra_linux_core STATIC
   fg/RifeScale.cpp
   fg/RifeVk.cpp
   fg/FrameInterpolator.cpp
+  fg/BorderGuard.cpp
   "${PROJECT_SOURCE_DIR}/src/beauty/OnnxLite.cpp"
   "${PROJECT_SOURCE_DIR}/src/beauty/TfliteLite.cpp"
   # Shared with Windows (portable C++).

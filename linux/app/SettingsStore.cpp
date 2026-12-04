@@ -108,6 +108,7 @@ FgSettings loadFgSettings()
     const float scale = q.value("fg/scale", 0.0).toFloat();
     s.multiplier = m == 2 || m == 3 ? m : 1;
     s.scale = scale == 1.0f || scale == 0.5f || scale == 0.25f ? scale : 0.0f;
+    s.edgeRepair = q.value("fg/edgeRepair", false).toBool();
     return s;
 }
 

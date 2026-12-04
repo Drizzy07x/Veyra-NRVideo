@@ -213,6 +213,24 @@ repeats. Filling 120 Hz from 30 fps (4X, 90 generated pictures a second) does
 not fit an RX 7700 at 1080p: rife_v4.26 9.5 ms and rife_v4.22_lite 9.8 ms per
 picture at flow scale 0.5, 7.5 ms at 0.25.
 
+Screen-edge repair (`fg/BorderGuard`, the Windows app's "画面边缘修补",
+off by default there too): content entering or leaving the screen exists in
+only one source picture, so the network smears the borders. A small
+coarse-to-fine block matcher estimates motion in the border strips of each
+source picture against the one before it (640x360, coarse 160x90, with a
+forward-backward check), and one-sided content is forward-splatted to the
+generated time and written into the 4 border bands (8% of the size); the
+interior is never touched (verified bit-identical). Shaders FgBorder*.hlsl,
+ported to storage buffers. Cost on the RX 7700 at 1080p: 0.2 ms per source
+picture. Measured against ground truth (the middle picture of three): on a
+30 fps PS5 capture the border bands went 40.66 -> 40.64 dB; on a synthetic
+pan (12 px per picture) 37.63 -> 37.71 dB. The top edge, where content left,
+improved from MSE 63 to 10 in its first rows, but the network's errors reach
+about 40 px into the border while only the strip that leaves within one
+picture can be rebuilt. So it stays off: `edgeRepair=true` under `[fg]` in
+~/.config/Veyra/veyra-linux.ini turns it on for playback, and
+`VEYRA_FG_BORDER=1` / `0` forces it for any run, including export.
+
 Sound of a capture device: a USB capture card exposes its HDMI audio as a
 separate sound card on the same USB device. Veyra finds it through sysfs (the
 video node's USB device, its sound card, the PipeWire source of that card)

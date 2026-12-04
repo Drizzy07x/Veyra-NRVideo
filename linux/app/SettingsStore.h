@@ -16,6 +16,7 @@ void saveEffectSettings(const engine::EffectSettings& settings);
 struct FgSettings {
     uint32_t multiplier = 1;
     float scale = 0.0f;
+    bool edgeRepair = false;   // fg/edgeRepair (edit the file): fg/BorderGuard, off by default
 };
 FgSettings loadFgSettings();
 void saveFgSettings(const FgSettings& settings);

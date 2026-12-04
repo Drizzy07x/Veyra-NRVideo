@@ -178,6 +178,7 @@ bool FgPlayback::ensure(uint32_t width, uint32_t height, std::string& error)
     config.width = width;
     config.height = height;
     config.scale = scale;
+    config.borderRepair = edgeRepair_;
     if (!interpolator_.initialize(*gpu_, shaderDir_, config, error)) return false;
     // In-between pictures of kAhead + 1 pairs (live), plus the shown one, plus one being written.
     outputs_.assign((kAhead + 1) * (multiplier_ - 1) + 2, gfx::Image{});

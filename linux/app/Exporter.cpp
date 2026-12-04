@@ -378,6 +378,7 @@ bool runExport(const ExportOptions& options, std::string& error)
                 fg::InterpolatorConfig config;
                 config.model = fgModel;
                 config.scale = options.fgScale;
+                config.borderRepair = options.fgEdgeRepair;
                 config.width = result->width;
                 config.height = result->height;
                 gpu.destroyImage(fgPicture);

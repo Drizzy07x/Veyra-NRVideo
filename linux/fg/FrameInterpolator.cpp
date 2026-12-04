@@ -3,6 +3,7 @@
 
 #include "common/Log.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <format>
 
@@ -60,6 +61,14 @@ bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::strin
         shutdown();
         return false;
     }
+    // VEYRA_FG_BORDER=1 / 0 forces the edge repair on / off (A/B comparisons).
+    const char* borderEnv = std::getenv("VEYRA_FG_BORDER");
+    if (borderEnv && (borderEnv[0] == '0' || borderEnv[0] == '1')) config_.borderRepair = borderEnv[0] == '1';
+    if (config_.borderRepair) {
+        std::string borderError;
+        if (!border_.initialize(context, shaderDir, config.width, config.height, paddedW_, paddedH_, kSlots, borderError))
+            log::warn(kComponent, "edge repair off: " + borderError);
+    }
     newest_ = -1;
     frames_ = pushes_ = 0;
     log::info(kComponent, std::format("{} ready for {}x{} (network {}x{})", net_.modelName(), config.width, config.height, paddedW_, paddedH_));
@@ -70,6 +79,7 @@ void FrameInterpolator::shutdown()
 {
     if (!context_) return;
     net_.shutdown();
+    border_.shutdown();
     pack_.destroy();
     unpack_.destroy();
     shot_.destroy();
@@ -103,6 +113,8 @@ int FrameInterpolator::push(const gfx::CommandFrame& frame, const gfx::Image& pi
         if (!shot_.dispatch(frame, rs, sc, sizeof(sc), mode == 0 ? (128 * 72 + 255) / 256 : mode == 1 ? 32 : 1, 1, 1)) return -1;
         bufferBarrier(frame.cmd);
     }
+    // Edge repair: the border motion against the picture pushed before (none after a reset).
+    if (border_.ready() && !border_.recordSource(frame, planes, slot, frames_ > 0 ? newest_ : -1)) return -1;
     newest_ = slot;
     ++pushes_;
     serial_[slot] = pushes_;
@@ -155,6 +167,12 @@ bool FrameInterpolator::unpack(const gfx::CommandFrame& frame, VkBuffer generate
         gfx::PassResource::uavBuffer(2, flags_.buffer, flagsOffset, kFlagsStride), gfx::PassResource::uav(3, output.view),
         gfx::PassResource::uavBuffer(4, planes_[earlier].buffer)};
     if (!unpack_.dispatch(frame, ru, c, sizeof(c), (config_.width + 15) / 16, (config_.height + 15) / 16)) return false;
+    if (earlier != slot && border_.ready()) {
+        bufferBarrier(cmd);   // the unpacked picture, read and written in place by the repair
+        if (!border_.compose(frame, planes_[earlier].buffer, planes_[slot].buffer, earlier, slot, t, flags_.buffer, flagsOffset,
+                kFlagsStride, output))
+            return false;
+    }
     gfx::VulkanContext::transition(cmd, output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     return true;
