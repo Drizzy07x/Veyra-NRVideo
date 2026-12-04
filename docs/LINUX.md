@@ -184,6 +184,20 @@ but a finished frame replaces a queued one instead of waiting behind it);
 console in rest mode) is restarted every 6 s until frames come back, so the
 picture returns when the source wakes without reopening Veyra.
 
+Without `width`/`height` in the spec (opening a device from the panel), the
+mode is chosen from the device's list: highest frame rate first, then exactly
+1920x1080, then the largest 16:9 mode up to 1080p. The UltraSemi card's
+driver default is 2560x1600 at 30 fps, which rescaled and stretched a 1080p60
+console to 16:10 at half the rate with twice the transfer time (34 ms).
+
+The same card's firmware sometimes stops answering (UVC probe control
+queries time out with -110, then VIDIOC_S_FMT fails with EIO) until it is
+replugged; rebinding its xHCI controller revives it.
+`tools/linux/capture-card-watchdog.sh` does that automatically when the
+kernel reports the hang (install it with the .service next to it, as root;
+`CARD=vendor:product` selects the card, at most one reset a minute); Veyra's
+6 s stream restart then picks the picture up again.
+
 A UltraSemi USB3 card (345f:2131) that the kernel had autosuspended after a
 night without signal no longer answered at all (descriptor reads timed out,
 port power cycling did not help); rebinding its xHCI controller brought it
