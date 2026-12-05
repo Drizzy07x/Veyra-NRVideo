@@ -231,6 +231,7 @@ void FgPlayback::reset()
     jobs_.clear();
     for (size_t i = 0; i < outputBusy_.size(); ++i) outputBusy_[i] = int(i) == shownImage_;
     lastSlot_ = -1;
+    lastShownClock_ = -1e18;
     interpolator_.reset();
 }
 
@@ -563,6 +564,17 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
     for (size_t i = 0; i < entries_.size() && entries_[i].time <= mediaNow; ++i)
         if (entries_[i].ready) chosen = int(i);
     if (chosen < 0) return nullptr;
+    // Even cadence: pictures due every `hold` refreshes (2 for 2X of 30 fps on 120 Hz) whose
+    // times sit near a refresh boundary would otherwise go up alternately one refresh early and
+    // one late (held 1, 3, 1, 3 refreshes) as the clock and the delay move by a fraction of a
+    // millisecond. Keep each picture up at least hold - 1/2 refreshes.
+    const double refresh = refreshMs_ / 1000.0;
+    const double spacing = effective_ > 0 && gapMs_ > 0 ? gapMs_ / 1000.0 / effective_ : 0.0;
+    const double hold = refresh > 0 ? spacing / refresh : 0.0;
+    if (hold >= 1.5) {
+        if (mediaNow - lastShownClock_ < (std::floor(hold + 0.25) - 0.5) * refresh) return nullptr;
+    }
+    lastShownClock_ = mediaNow;
     for (int i = 0; i < chosen; ++i) {
         const Entry& e = entries_.front();
         if (!e.real) {

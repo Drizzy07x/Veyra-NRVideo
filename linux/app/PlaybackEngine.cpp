@@ -545,8 +545,11 @@ bool PlaybackEngine::tick(Clock::time_point now, int& waitMs)
             const double generated = double(st.generated - fgGeneratedSeen_) / windowSeconds;
             statsLine_ += std::format(" · FG {}X {:.1f} generated/s, {} late", fg_.multiplier(), generated, st.late);
             fgRate_ = std::format("{:.0f} generated/s, {} late", generated, st.late - fgLateSeen_);
-            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total) picture={:.1f} ms wall source={:.2f} ms GPU delay={:.0f} ms",
-                fg_.multiplier(), generated, st.late, fg_.pictureWallMs(), fg_.sourceMs(), liveDelay_ * 1000.0));
+            log::info(kComponent, std::format("fg {}X generated={:.1f}/s late={} (total) picture={:.1f} ms wall source={:.2f} ms GPU delay={:.0f} ms"
+                " held 1/2/3/4+={}/{}/{}/{}",
+                fg_.multiplier(), generated, st.late, fg_.pictureWallMs(), fg_.sourceMs(), liveDelay_ * 1000.0,
+                cadence_[0], cadence_[1], cadence_[2], cadence_[3]));
+            for (auto& c : cadence_) c = 0;
             fgGeneratedSeen_ = st.generated;
             fgLateSeen_ = st.late;
         }
@@ -584,6 +587,17 @@ void PlaybackEngine::framePresented()
 {
     ++presents_;
     ++presentsWindow_;
+    if (pictureThisFrame_) {
+        pictureThisFrame_ = false;
+        const auto swap = Clock::now();
+        const double refresh = fg_.refreshSeconds();
+        if (lastPictureSwap_.time_since_epoch().count() > 0 && refresh > 0) {
+            const double held = std::chrono::duration<double>(swap - lastPictureSwap_).count() / refresh;
+            const int bucket = std::clamp(int(std::lround(held)), 1, 4) - 1;
+            ++cadence_[bucket];
+        }
+        lastPictureSwap_ = swap;
+    }
     // Async frame generation: the frame is submitted, so runs that read what it packed can go.
     if (fgActive()) fg_.afterSubmit(fgClock(Clock::now()));
 }
@@ -841,9 +855,23 @@ void PlaybackEngine::blitToDisplay(const gfx::CommandFrame& frame, gfx::Image& s
     encode_.dispatch(frame, r, c, sizeof(c), (display.width + 15) / 16, (display.height + 15) / 16);
 }
 
+PlaybackEngine::Clock::time_point PlaybackEngine::frameGrid(Clock::time_point now)
+{
+    const double period = fg_.refreshSeconds();
+    if (grid_.time_since_epoch().count() == 0 || period <= 0) return grid_ = now;
+    const double since = std::chrono::duration<double>(now - grid_).count();
+    const double steps = std::round(since / period);
+    const double error = since - steps * period;
+    // A pause in rendering, a refresh-rate change or a jump: start the grid again.
+    if (steps < 0 || steps > 600 || std::abs(error) > 0.35 * period) return grid_ = now;
+    // Follow the record time slowly (the display clock and the CPU clock drift apart).
+    grid_ += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(steps * period + 0.05 * error));
+    return grid_;
+}
+
 void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::Image& display)
 {
-    const auto now = Clock::now();
+    const auto now = frameGrid(Clock::now());
     VkCommandBuffer cmd = frame.cmd;
     if (pending_) {
         double pts = 0;
@@ -902,6 +930,7 @@ void PlaybackEngine::recordFrameGeneration(const gfx::CommandFrame& frame, gfx::
         currentPts_ = live() ? 0.0 : pts;
         ++shown_;
         ++shownWindow_;
+        pictureThisFrame_ = true;
         blitToDisplay(frame, *picture, display);
     } else if (haveFrame_ && displayDirty_ && fg_.current()) {
         blitToDisplay(frame, *fg_.current(), display);

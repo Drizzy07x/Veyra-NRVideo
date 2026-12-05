@@ -213,6 +213,19 @@ repeats. Filling 120 Hz from 30 fps (4X, 90 generated pictures a second) does
 not fit an RX 7700 at 1080p: rife_v4.26 9.5 ms and rife_v4.22_lite 9.8 ms per
 picture at flow scale 0.5, 7.5 ms at 0.25.
 
+Even cadence: the log line `fg ... held 1/2/3/4+=` counts, per second, how many
+refreshes each new picture stayed on screen (from the swap times). With 2X of
+a 30 fps game on 120 Hz every picture should hold 2. It measured 1 and 3
+alternately (27/6/27) for long stretches although nothing was late: the
+pictures were due right at a refresh boundary, and the record time (about a
+millisecond of jitter) and the slowly moving display delay put them
+alternately on either side. Pictures are now picked against a steady grid
+locked to the refresh period (`PlaybackEngine::frameGrid`), and a picture
+stays up at least its spacing minus half a refresh (`FgPlayback::present`).
+Measured over 2 minutes of a 30 fps game: 98.4% of the pictures held exactly
+2 refreshes (before: about half alternated 1/3), display delay unchanged
+(about 32 ms).
+
 Screen-edge repair (`fg/BorderGuard`, the Windows app's "画面边缘修补",
 off by default there too): content entering or leaving the screen exists in
 only one source picture, so the network smears the borders. A small

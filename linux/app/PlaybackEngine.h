@@ -234,6 +234,16 @@ private:
     void updateCaptureSoundDelay(double captureSeconds);
     double captureOffset_ = -1;           // live: arrival - driver timestamp, smoothed (s)   // also counted on the decode thread
     uint64_t shownWindow_ = 0, presentsWindow_ = 0;
+    // Frame generation cadence: refreshes between consecutive new pictures (1, 2, 3, 4+), from
+    // the swap times. At 2X of a 30 fps source on 120 Hz every picture should hold 2.
+    bool pictureThisFrame_ = false;
+    // Frame generation picks pictures against a steady refresh grid locked to the record times:
+    // the raw record time jitters by about a millisecond, and with pictures due right at a
+    // refresh boundary that made them alternate between 1 and 3 refreshes on screen.
+    Clock::time_point frameGrid(Clock::time_point now);
+    Clock::time_point grid_{};
+    Clock::time_point lastPictureSwap_{};
+    uint64_t cadence_[4] = {};
     Clock::time_point statsTime_ = Clock::now();
     double ingestMsWindow_ = 0, effectsMsWindow_ = 0;
     std::string statsLine_;
