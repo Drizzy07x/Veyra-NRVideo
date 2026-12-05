@@ -182,6 +182,7 @@ private:
     bool sourceThisFrame_ = false;      // this frame ingested a picture (work() charges it)
     double sourceMs_ = 0, sourceDev_ = 0;
     double gapMs_ = 0;                  // source picture interval, EWMA
+    double lastShownClock_ = -1e18;     // mediaNow when the shown picture went up (cadence hold)
 
     // Async compute.
     static constexpr uint32_t kResults = 3;
