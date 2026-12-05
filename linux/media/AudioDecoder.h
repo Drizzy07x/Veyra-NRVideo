@@ -61,6 +61,7 @@ private:
     int swrRate_ = 0, swrFormat_ = -1;
     int streamIndex_ = -1;
     double timeBase_ = 0;
+    double startOffset_ = 0;   // the container's start_time: media times count from it (MPEG-TS starts late)
     uint32_t rate_ = 0;
     double nextPts_ = 0;       // continues the timeline over frames without PTS
     double trimBefore_ = -1;   // accurate seek

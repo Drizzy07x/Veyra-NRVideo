@@ -315,12 +315,14 @@ struct FaceMeshVk::Impl {
         context->destroyBuffer(state);
     }
 
-    void upload(const gfx::CommandFrame& frame)
+    // False while the weights are not on the GPU yet (the frame's upload ring was full): the
+    // network must not run on uninitialised weights and state.
+    bool upload(const gfx::CommandFrame& frame)
     {
-        if (weightsUploaded) return;
+        if (weightsUploaded) return true;
         gfx::UploadAlloc alloc;
         const VkDeviceSize bytes = VkDeviceSize(weights.size()) * 4;
-        if (!context->allocUpload(frame, bytes, 16, alloc)) return;
+        if (!context->allocUpload(frame, bytes, 16, alloc)) return false;
         std::memcpy(alloc.cpu, weights.data(), bytes);
         const VkBufferCopy copy{alloc.offset, 0, bytes};
         vkCmdCopyBuffer(frame.cmd, alloc.buffer, weightBuffer.buffer, 1, &copy);
@@ -328,6 +330,7 @@ struct FaceMeshVk::Impl {
         vkCmdFillBuffer(frame.cmd, state.buffer, 0, VK_WHOLE_SIZE, 0);
         memoryBarrier(frame.cmd);
         weightsUploaded = true;
+        return true;
     }
 
     bool dispatch(const gfx::CommandFrame& frame, VkImageView source, Kind kind, const uint32_t* constants, uint32_t groupsX,
@@ -411,7 +414,7 @@ bool FaceMeshVk::record(const gfx::CommandFrame& frame, const Frame& f)
 {
     Impl& d = *impl_;
     if (!d.ready || !f.source || !f.width || !f.height) return false;
-    d.upload(frame);
+    if (!d.upload(frame)) return false;   // tried again next frame
     const uint32_t capacity = std::clamp(f.maxFaces, 1u, kMaxFaces);
     uint32_t c[kConstantDwords]{};
     c[0] = f.width; c[1] = f.height; c[2] = f.hdr ? 1u : 0u;
@@ -462,11 +465,11 @@ bool FaceMeshVk::runNetwork(const std::vector<float>& input, uint32_t count, std
     gfx::CommandFrame frame;
     bool ok = ctx.beginFrame(frame);
     if (ok) {
-        d.upload(frame);
+        ok = d.upload(frame);
         const VkBufferCopy toScratch{0, in.offset * 16, inputBytes};
         vkCmdCopyBuffer(frame.cmd, upload.buffer, d.scratch.buffer, 1, &toScratch);
         memoryBarrier(frame.cmd);
-        ok = d.recordLayers(frame, count, count);
+        ok = d.recordLayers(frame, count, count) && ok;
         const VkBufferCopy outs[] = {{landmarks.offset * 16, 0, landmarkBytes}, {flag.offset * 16, landmarkBytes, flagBytes}};
         vkCmdCopyBuffer(frame.cmd, d.scratch.buffer, readback.buffer, 2, outs);
         uint64_t value = 0;

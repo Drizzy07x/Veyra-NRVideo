@@ -227,7 +227,7 @@ void FgPlayback::reset()
     jobs_.clear();
     for (size_t i = 0; i < outputBusy_.size(); ++i) outputBusy_[i] = int(i) == shownImage_;
     lastSlot_ = -1;
-    lastShownClock_ = -1e18;
+    lastShownClock_ = lastShownTime_ = -1e18;
     interpolator_.reset();
 }
 
@@ -257,8 +257,11 @@ double FgPlayback::pictureWallMs() const
 {
     if (async_) return lagMs_;
     if (!measured_) return 0.0;
+    // Consecutive pairs (the steady state) re-encode one picture when the plan allows it.
+    const fg::EncoderReuse reuse = const_cast<fg::FrameInterpolator&>(interpolator_).network().encoderReusable()
+        ? fg::EncoderReuse::Shift : fg::EncoderReuse::None;
     double total = 0;
-    for (size_t i = 0; i < stepMs_.size(); ++i) total += stepCost(i);
+    for (size_t i = 0; i < stepMs_.size(); ++i) total += stepCost(i, reuse);
     return total * (refreshMs_ / averageBudgetMs());
 }
 
@@ -573,14 +576,15 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
     // Even cadence: pictures due every `hold` refreshes (2 for 2X of 30 fps on 120 Hz) whose
     // times sit near a refresh boundary would otherwise go up alternately one refresh early and
     // one late (held 1, 3, 1, 3 refreshes) as the clock and the delay move by a fraction of a
-    // millisecond. Keep each picture up at least hold - 1/2 refreshes.
+    // millisecond. Keep each picture up at least its spacing from the shown one, in refreshes,
+    // minus 1/2. The spacing is the pair's own (not an average), so a frame-rate change applies
+    // from the first picture at the new rate.
     const double refresh = refreshMs_ / 1000.0;
-    const double spacing = effective_ > 0 && gapMs_ > 0 ? gapMs_ / 1000.0 / effective_ : 0.0;
-    const double hold = refresh > 0 ? spacing / refresh : 0.0;
-    if (hold >= 1.5) {
-        if (mediaNow - lastShownClock_ < (std::floor(hold + 0.25) - 0.5) * refresh) return nullptr;
-    }
-    lastShownClock_ = mediaNow;
+    // Only for the picture right after the shown one: when later ones are due too, it is late.
+    const double hold = refresh > 0 && chosen == 0 ? (entries_.front().time - lastShownTime_) / refresh : 0.0;
+    // (Pictures more than 150 ms apart: a gap after a stall or seek, not a cadence.)
+    if (hold >= 1.5 && hold * refresh < 0.15 && mediaNow - lastShownClock_ < (std::floor(hold + 0.25) - 0.5) * refresh)
+        return nullptr;
     for (int i = 0; i < chosen; ++i) {
         const Entry& e = entries_.front();
         if (!e.real) {
@@ -613,6 +617,8 @@ gfx::Image* FgPlayback::present(const gfx::CommandFrame& frame, double mediaNow,
         ++stats_.generated;
     }
     if (previous >= 0 && previous != shownImage_) outputBusy_[size_t(previous)] = false;
+    lastShownClock_ = mediaNow;
+    lastShownTime_ = e.time;
     pts = e.time;
     return shown_;
 }

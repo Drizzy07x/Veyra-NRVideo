@@ -451,6 +451,7 @@ void VulkanContext::shutdown()
             }
         slots_.clear();
         asyncSlots_.clear();
+        nextSlot_ = asyncNextSlot_ = 0;   // a re-initialised context may have fewer slots
         if (timeline_) vkDestroySemaphore(device_, timeline_, nullptr);
         timeline_ = VK_NULL_HANDLE;
         if (asyncTimeline_) vkDestroySemaphore(device_, asyncTimeline_, nullptr);

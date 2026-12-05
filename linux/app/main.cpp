@@ -316,6 +316,7 @@ int main(int argc, char** argv)
         e.shaderDir = options.shaderDir;
         e.validation = options.validation;
         e.audio = options.audio;
+        e.fgEdgeRepair = options.fgEdgeRepair;
         e.fgMultiplier = fgMultiplier;   // the command line only: stored playback choices do not apply to --export
         e.fgModel = fgModel;
         e.fgScale = fgScale > 0 ? fgScale : 1.0f;
@@ -332,7 +333,9 @@ int main(int argc, char** argv)
     qInstallMessageHandler(qtMessage);
     // Qt Quick renders on Veyra's VkDevice and queue. The basic render loop
     // keeps all queue use on the GUI thread (see VideoView.h).
-    if (qEnvironmentVariableIsEmpty("QSG_RENDER_LOOP")) qputenv("QSG_RENDER_LOOP", "basic");
+    // Forced: another loop would record on the render thread while the GUI thread changes the
+    // engine, and submit to the shared queue from two threads.
+    if (qgetenv("QSG_RENDER_LOOP") != "basic") qputenv("QSG_RENDER_LOOP", "basic");
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
     QGuiApplication application(argc, argv);
     QGuiApplication::setApplicationName("Veyra");
@@ -428,6 +431,7 @@ int main(int argc, char** argv)
         }
         code = application.exec();
         engine.setPaused(true);
+        engine.silence();
     }
     log::info("app", "exit code=" + std::to_string(code));
     return code;

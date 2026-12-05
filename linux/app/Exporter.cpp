@@ -54,6 +54,7 @@ struct Output {
     AVStream* video = nullptr;
     std::unique_ptr<AVFormatContext, FormatIn> audioIn;
     int audioIndex = -1;
+    int64_t audioStart = 0;   // the input's start_time (AV_TIME_BASE): video times count from it
     AVStream* audio = nullptr;
     bool audioDone = true;
     std::unique_ptr<AVPacket, PacketDel> audioPacket{av_packet_alloc()};
@@ -85,6 +86,10 @@ struct Output {
                 continue;
             }
             const AVRational inTb = audioIn->streams[audioIndex]->time_base;
+            // Same origin as the video (VideoDecoder subtracts the container's start_time).
+            const int64_t shift = av_rescale_q(audioStart, AV_TIME_BASE_Q, inTb);
+            if (p->pts != AV_NOPTS_VALUE) p->pts -= shift;
+            if (p->dts != AV_NOPTS_VALUE) p->dts -= shift;
             const double t = p->pts != AV_NOPTS_VALUE ? p->pts * av_q2d(inTb) : 0.0;
             av_packet_rescale_ts(p, inTb, audio->time_base);
             p->stream_index = audio->index;
@@ -173,6 +178,7 @@ bool runExport(const ExportOptions& options, std::string& error)
         if (avformat_open_input(&in, options.input.c_str(), nullptr, nullptr) == 0 &&
             avformat_find_stream_info(in, nullptr) >= 0) {
             out.audioIn.reset(in);
+            out.audioStart = in->start_time != AV_NOPTS_VALUE ? in->start_time : 0;
             out.audioIndex = av_find_best_stream(in, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
             if (out.audioIndex >= 0) {
                 AVCodecParameters* par = in->streams[out.audioIndex]->codecpar;
@@ -250,6 +256,7 @@ bool runExport(const ExportOptions& options, std::string& error)
     std::deque<InFlight> inFlight;
     uint64_t encoded_frames = 0, submitted = 0;
     double lastPts = -1;
+    bool havePts = false;   // pts can start below 0 (an MP4 edit list's pre-roll)
     const media::VideoEncoder::PacketSink writePacket = [&](AVPacket* packet) {
         av_packet_rescale_ts(packet, enc->time_base, out.video->time_base);
         packet->stream_index = out.video->index;
@@ -271,11 +278,12 @@ bool runExport(const ExportOptions& options, std::string& error)
         // Monotonic PTS: a decoder timestamp that repeats or goes back is
         // nudged one tick forward (the encoder rejects it otherwise); logged.
         int64_t pts = std::llround(f.pts * kTimeBase);
-        if (lastPts >= 0 && pts <= int64_t(lastPts)) {
+        if (havePts && pts <= int64_t(lastPts)) {
             log::warn(kComponent, std::format("non-increasing pts {:.4f}s after {:.4f}s; +1 tick", f.pts, lastPts / kTimeBase));
             pts = int64_t(lastPts) + 1;
         }
         lastPts = double(pts);
+        havePts = true;
         if (!encoder.encodeNv12(static_cast<const uint8_t*>(readback[f.slot].mapped), pts, writePacket, error)) return false;
         ++encoded_frames;
         return true;
@@ -308,6 +316,16 @@ bool runExport(const ExportOptions& options, std::string& error)
         region.bufferOffset = lumaBytes;
         region.imageExtent = {outW / 2, outH / 2, 1};
         vkCmdCopyImageToBuffer(cmd.cmd, uvPlane.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback[cmd.slot].buffer, 1, &region);
+        // The encoder reads the mapped buffer on the host after the timeline wait.
+        VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        toHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &toHost;
+        vkCmdPipelineBarrier2(cmd.cmd, &dependency);
         return done;
     };
     auto submitEncode = [&](const gfx::CommandFrame& cmd, bool recorded, double pts) -> bool {
@@ -419,7 +437,9 @@ bool runExport(const ExportOptions& options, std::string& error)
     }
     while (ok && !inFlight.empty()) ok = encodeOldest();
     if (ok) ok = encoder.flush(writePacket, error);
-    out.pumpAudio(1e18);
+    // The rest of the audio only when the video is complete: a cancelled or failed export would
+    // otherwise demux (or download) the whole remaining track and carry sound past its last frame.
+    out.pumpAudio(ok ? 1e18 : (havePts ? lastPts / kTimeBase : 0.0));
     gpu.waitIdle();
     if (out.headerWritten && !out.trailerWritten) {
         av_write_trailer(out.format);

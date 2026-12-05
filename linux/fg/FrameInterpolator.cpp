@@ -71,6 +71,9 @@ bool FrameInterpolator::initialize(gfx::VulkanContext& context, const std::strin
     }
     newest_ = -1;
     frames_ = pushes_ = 0;
+    // Serials restart at 1: features from before must not match a new pair (the arena is new).
+    featuresValid_ = false;
+    std::fill(std::begin(serial_), std::end(serial_), 0);
     log::info(kComponent, std::format("{} ready for {}x{} (network {}x{})", net_.modelName(), config.width, config.height, paddedW_, paddedH_));
     return true;
 }
@@ -150,6 +153,8 @@ bool FrameInterpolator::beginGenerate(const gfx::CommandFrame& frame, int earlie
 EncoderReuse FrameInterpolator::predictReuse(int earlier, int later) const
 {
     if (earlier < 0 || later < 0 || earlier >= int(kSlots) || later >= int(kSlots) || !featuresValid_) return EncoderReuse::None;
+    // A plan without reusable encoder steps runs them in full whatever the pair (RifeNet::record).
+    if (!net_.encoderReusable()) return EncoderReuse::None;
     if (serial_[earlier] == featureEarlier_ && serial_[later] == featureLater_) return EncoderReuse::Same;
     return serial_[earlier] == featureLater_ ? EncoderReuse::Shift : EncoderReuse::None;
 }

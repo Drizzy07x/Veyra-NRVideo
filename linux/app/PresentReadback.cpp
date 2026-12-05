@@ -80,7 +80,18 @@ bool PresentReadback::record(const gfx::CommandFrame& frame, gfx::Image& display
     if (!ensureTargets(w, h, sink)) return false;
     if (frame.slot >= slots_.size()) return false;
     Slot& slot = slots_[frame.slot];
-    harvest(slot, sink); // converted when this slot was last used; the GPU is done with it
+    // Qt waits for frame K-2 before it starts frame K and every Qt frame advances the slot, so
+    // every slot but the previous frame's holds a finished conversion. Hand them all over now,
+    // oldest first: harvesting only this frame's slot delivered pictures out of order when
+    // frames without a readback (UI-only redraws, frame-generation work frames) came between.
+    {
+        const size_t previous = (frame.slot + slots_.size() - 1) % slots_.size();
+        std::vector<Slot*> done;
+        for (size_t i = 0; i < slots_.size(); ++i)
+            if (i != previous && slots_[i].pending) done.push_back(&slots_[i]);
+        std::sort(done.begin(), done.end(), [](const Slot* a, const Slot* b) { return a->presented < b->presented; });
+        for (Slot* s : done) harvest(*s, sink);
+    }
     VkCommandBuffer cmd = frame.cmd;
 
     gfx::Image* source = &display;

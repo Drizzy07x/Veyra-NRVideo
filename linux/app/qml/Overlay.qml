@@ -381,7 +381,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
-                IconButton { glyph: veyra.paused ? "▶" : "❚❚"; onClicked: veyra.togglePause() }
+                IconButton { glyph: veyra.paused ? "▶" : "❚❚"; visible: !veyra.live; onClicked: veyra.togglePause() }
                 Text {
                     text: root.clock(seekBar.pressed ? seekBar.value : veyra.position) + " / " + root.clock(veyra.duration)
                     color: root.t2; font.pixelSize: 12; font.family: "monospace"

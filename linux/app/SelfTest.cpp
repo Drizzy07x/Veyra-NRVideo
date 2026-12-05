@@ -248,6 +248,7 @@ int runBench(const std::string& shaderDir, const std::string& path, uint64_t max
         }
         if (!output.valid() || output.width != view.width || output.height != view.height) {
             ctx.waitIdle();
+            ctx.destroyImage(output);
             if (!ctx.createImage2D(view.width, view.height, VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, output, "bench-out"))
                 return 1;

@@ -48,7 +48,8 @@ private:
 
     QTimer tick_;
     std::atomic<bool> wakePending_{false};
-    QMetaObject::Connection beforeRendering_, frameSwapped_;
+    QMetaObject::Connection beforeRendering_, frameSwapped_, screenChanged_, refreshChanged_;
+    void updateRefreshRate(QQuickWindow* window);
     gfx::Image display_;
     QSGTexture* texture_ = nullptr;
     QRectF videoRect_;

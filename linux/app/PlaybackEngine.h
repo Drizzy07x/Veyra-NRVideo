@@ -70,6 +70,9 @@ public:
     bool handleKey(int key); // keyboard shortcuts; false if unhandled
     void setPaused(bool paused);
     bool paused() const { return paused_; }
+    // Quiet the sound before teardown (also for a live source, which ignores pause).
+    void silence() { audioOut_.setPaused(true); }
+    bool isLive() const { return live(); }
     bool ended() const { return ended_; }   // reached the end (no loop): nothing is playing
     void seekTo(double seconds);
     void setVolume(float volume); // 0..1.5
