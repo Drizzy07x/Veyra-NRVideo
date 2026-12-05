@@ -5,13 +5,17 @@
 // video node's USB device -> its sound card -> the source with that api.alsa.card) and
 // forwards it to an AudioOutput with a small, adjustable queue (setDelay: keep the sound in
 // step with a picture shown later, e.g. behind frame generation). When the card drops off the
-// bus and comes back, maintain() connects to its new source.
+// bus and comes back, a maintenance thread connects to its new source (and reopens the
+// AudioOutput when PipeWire itself restarted), off the video decode thread: a reconnect waits
+// on PipeWire round trips that can take seconds while it restarts.
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 
 struct pw_thread_loop;
 struct pw_stream;
@@ -35,9 +39,6 @@ public:
     void close();
     // Opened (and not closed): the sound is forwarded, or will be again once it reconnects.
     bool isOpen() const { return wanted_.load(std::memory_order_relaxed); }
-    // From one thread (not the PipeWire one): reconnect when no sound arrived for a second
-    // (the card was reset or re-plugged; its source node is new). Rate-limited, cheap otherwise.
-    void maintain();
     // Sound queued before it plays, seconds (the picture's delay behind the capture).
     void setDelay(double seconds) { delay_.store(seconds, std::memory_order_relaxed); }
     std::string description() const;
@@ -47,6 +48,15 @@ public:
 private:
     bool connect(std::string& error);
     void disconnect();
+    // Reconnect when no sound arrived for a second (the card was reset or re-plugged; its source
+    // node is new). Rate-limited; runs on maintainer_.
+    void maintain();
+    void maintainLoop();
+
+    std::thread maintainer_;
+    std::mutex maintainMutex_;
+    std::condition_variable maintainWake_;
+    bool maintainStop_ = false;
 
     std::string device_;
     std::atomic<bool> wanted_{false};

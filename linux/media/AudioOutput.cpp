@@ -25,6 +25,7 @@ void onStateChanged(void* data, pw_stream_state old, pw_stream_state state, cons
         self->lost_ = true;
     } else {
         log::trace(kComponent, std::string("stream state ") + pw_stream_state_as_string(state));
+        if (state == PW_STREAM_STATE_STREAMING) self->streamed_ = true;
         // Dropped by the graph after it was running (the daemon went away).
         if (state == PW_STREAM_STATE_UNCONNECTED && (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING))
             self->lost_ = true;
@@ -47,6 +48,15 @@ AudioOutput::~AudioOutput() { close(); }
 bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames)
 {
     std::lock_guard life(lifeMutex_);
+    {
+        // New media starts unpaused, with no clock: a pause of the previous media must not
+        // carry over (the stream would stay inactive and clock() would report its position).
+        std::lock_guard lock(mutex_);
+        paused_ = false;
+        frozenValid_ = false;
+        clockValid_ = false;
+    }
+    failedReopens_ = 0;
     wanted_ = openLocked(rate, channels, mediaName, error, latencyFrames);
     return wanted_;
 }
@@ -64,14 +74,20 @@ void AudioOutput::maintain()
     std::lock_guard life(lifeMutex_);
     if (!wanted_ || !lost_) return;
     const auto now = Clock::now();
-    if (now - lastReopen_ < std::chrono::seconds(1)) return;
+    if (streamed_) failedReopens_ = 0;   // the stream ran before it was lost
+    if (now - lastReopen_ < std::chrono::seconds(1u << failedReopens_)) return;
     lastReopen_ = now;
+    failedReopens_ = std::min(failedReopens_ + 1, 5u);   // cleared once this one streams
     log::warn(kComponent, "PipeWire stream lost; reopening");
     std::string error;
     const std::string name = mediaName_;
     if (!openLocked(rate_, channels_, name, error, latencyFrames_)) {
         log::warn(kComponent, "reopen failed: " + error);
-        lost_ = true;   // retried a second later
+        // Writers keep waiting for the next attempt instead of returning at once (a file's
+        // audio thread would otherwise decode to the end in a busy loop, dropping it all).
+        std::lock_guard lock(mutex_);
+        closing_ = false;
+        lost_ = true;
         return;
     }
     bool paused;
@@ -90,12 +106,17 @@ bool AudioOutput::openLocked(uint32_t rate, uint32_t channels, const std::string
 {
     closeLocked();
     lost_ = false;
+    streamed_ = false;
     mediaName_ = mediaName;
     latencyFrames_ = latencyFrames;
     std::call_once(gInit, [] { pw_init(nullptr, nullptr); });
-    rate_ = rate;
-    channels_ = channels;
-    closing_ = false;
+    {
+        // pushLive (CaptureAudio's PipeWire thread) runs during a reopen.
+        std::lock_guard lock(mutex_);
+        rate_ = rate;
+        channels_ = channels;
+        closing_ = false;
+    }
     loop_ = pw_thread_loop_new("veyra-audio", nullptr);
     if (!loop_) {
         error = "pw_thread_loop_new failed";
@@ -161,9 +182,10 @@ void AudioOutput::closeLocked()
 bool AudioOutput::write(std::vector<float> samples, double pts, uint64_t generation)
 {
     if (samples.empty()) return true;
+    std::unique_lock lock(mutex_);
+    if (!channels_) return false;
     const size_t frames = samples.size() / channels_;
     const size_t capacity = size_t(kQueueSeconds * rate_);
-    std::unique_lock lock(mutex_);
     // A lost stream never drains: give up the chunk so the writer can call maintain().
     while (!space_.wait_for(lock, std::chrono::milliseconds(250),
         [&] { return closing_ || generation != generation_ || queuedFrames_ + frames <= capacity || blocks_.empty(); })) {
@@ -177,9 +199,9 @@ bool AudioOutput::write(std::vector<float> samples, double pts, uint64_t generat
 
 void AudioOutput::pushLive(const float* interleaved, size_t frames, double keepSeconds)
 {
-    if (!frames || !channels_) return;
+    if (!frames) return;
     std::lock_guard lock(mutex_);
-    if (closing_) return;
+    if (closing_ || !channels_) return;
     const size_t keep = size_t(std::max(0.0, keepSeconds) * rate_);
     const size_t tolerance = rate_ / 100;   // 10 ms
     if (queuedFrames_ + frames + tolerance < keep) {
@@ -279,6 +301,8 @@ void AudioOutput::process()
     spa_buffer* buf = b->buffer;
     auto* dst = static_cast<float*>(buf->datas[0].data);
     if (!dst) {
+        buf->datas[0].chunk->offset = 0;
+        buf->datas[0].chunk->size = 0;   // nothing written: no stale size back to the graph
         pw_stream_queue_buffer(stream_, b);
         return;
     }

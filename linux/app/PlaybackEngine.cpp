@@ -79,7 +79,7 @@ bool PlaybackEngine::openMedia(const std::string& path, std::string& error)
         if (audioDecoder_.open(options_.path, audioError) &&
             audioOut_.open(audioDecoder_.sampleRate(), media::AudioDecoder::kChannels,
                 std::filesystem::path(options_.path).filename().string(), audioError)) {
-            audioOut_.setVolume(options_.volume);
+            audioOut_.setVolume(muted_ ? 0.0f : options_.volume);
             audioActive_ = true;
             audioThread_ = std::thread([this] { audioLoop(); });
         } else if (!audioError.empty()) {
@@ -227,11 +227,16 @@ bool PlaybackEngine::setEffects(const engine::EffectSettings& settings)
 
 void PlaybackEngine::stopDecoder()
 {
-    stop_ = true;
+    {
+        // Under each wait's mutex: a thread between its predicate check and its wait would
+        // otherwise miss the notify and block for good (join() would hang).
+        std::scoped_lock lock(queueMutex_, audioMutex_);
+        stop_ = true;
+    }
     queueSpace_.notify_all();
     audioWake_.notify_all();
-    if (decodeThread_.joinable()) decodeThread_.join();   // it reconnects the capture sound
-    captureAudio_.close();   // before the output it feeds
+    if (decodeThread_.joinable()) decodeThread_.join();
+    captureAudio_.close();   // before the output it feeds (its maintenance thread reopens that output)
     audioOut_.close(); // wakes a blocked write
     if (audioThread_.joinable()) audioThread_.join();
 }
@@ -246,6 +251,7 @@ void PlaybackEngine::decodeLoop()
     auto released = Clock::now();   // simulated live: frames leave at their time from here
     double dropBefore = -1.0;
     bool markDiscontinuity = false; // loop wrap -> first frame after it re-anchors the clock
+    bool loopFailed = false;        // the loop seek failed once: end there (until a seek works)
     while (!stop_) {
         std::optional<double> seek;
         uint64_t generation = 0;
@@ -265,11 +271,10 @@ void PlaybackEngine::decodeLoop()
         if (seek) {
             released = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(*seek));
             dropBefore = decoder_.seek(*seek) ? *seek : -1.0;
+            if (dropBefore >= 0) loopFailed = false;
             markDiscontinuity = false;
             continue;
         }
-        if (captureAudio_.isOpen()) audioOut_.maintain();   // PipeWire restarted under us
-        captureAudio_.maintain();   // the card's sound reconnects after a reset or re-plug
         media::DecodedFrame frame;
         const auto r = decoder_.next(frame);
         if (simulateLive_ && r == media::VideoDecoder::Result::Frame)
@@ -293,19 +298,32 @@ void PlaybackEngine::decodeLoop()
             queueMutex_.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             queueMutex_.lock();
-        } else if (r == media::VideoDecoder::Result::End && options_.loop) {
+        } else if (r == media::VideoDecoder::Result::End && options_.loop && !loopFailed) {
             // Loop wrap in place: a seek request would clear the frames still queued (the end
             // of the file) and the audio tail. The first frame after the wrap is marked; the
             // player re-anchors its clock and restarts the audio when it takes that frame.
             queueMutex_.unlock();
-            decoder_.seek(0.0);
+            const bool wrapped = decoder_.seek(0.0);
             queueMutex_.lock();
+            if (!wrapped) {
+                // A source that cannot seek (a pipe, a server without ranges) would retry at once
+                // forever: end the playback instead.
+                log::warn(kComponent, "loop: the source cannot seek back to the start; stopping at its end");
+                loopFailed = true;
+                continue;
+            }
             markDiscontinuity = true;
             released = Clock::now();
         } else {
             decoderEnded_ = true;
             if (r == media::VideoDecoder::Result::Error) log::error(kComponent, "decoder stopped on error");
             else log::info(kComponent, "end of stream");
+            if (live) {
+                // Live never waits on queueSpace_ (a simulated live file at its end): do not spin.
+                queueMutex_.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                queueMutex_.lock();
+            }
         }
     }
 }
@@ -320,6 +338,7 @@ void PlaybackEngine::requestSeek(double seconds)
         ++seekGeneration_;
         queue_.clear();
     }
+    pending_.reset();   // a frame from before the seek must not be shown (and use up historyReset_)
     queueSpace_.notify_all();
     seekAudio(seconds);
     clockStarted_ = false; // re-anchor on the first frame after the seek (explicit reset)
@@ -601,8 +620,8 @@ void PlaybackEngine::framePresented()
         const double refresh = fg_.refreshSeconds();
         if (lastPictureSwap_.time_since_epoch().count() > 0 && refresh > 0) {
             const double held = std::chrono::duration<double>(swap - lastPictureSwap_).count() / refresh;
-            const int bucket = std::clamp(int(std::lround(held)), 1, 4) - 1;
-            ++cadence_[bucket];
+            // Longer than 8 refreshes: a pause, seek, new media or stall, not a cadence slip.
+            if (held <= 8.0) ++cadence_[std::clamp(int(std::lround(held)), 1, 4) - 1];
         }
         lastPictureSwap_ = swap;
     }

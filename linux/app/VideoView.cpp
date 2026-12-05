@@ -51,23 +51,34 @@ void VideoView::wake()
     tick_.start(0);
 }
 
+void VideoView::updateRefreshRate(QQuickWindow* w)
+{
+    // The same screen can change its mode (refresh rate) too.
+    disconnect(refreshChanged_);
+    if (w->screen()) refreshChanged_ = connect(w->screen(), &QScreen::refreshRateChanged, this, [this, w] { updateRefreshRate(w); });
+    if (!s_engine || !w->screen()) return;
+    // VEYRA_REFRESH_HZ: tests in a headless compositor stand in for a faster display.
+    const char* forced = std::getenv("VEYRA_REFRESH_HZ");
+    const double hz = forced && std::atof(forced) > 1 ? std::atof(forced) : w->screen()->refreshRate();
+    s_engine->setRefreshRate(hz);
+    log::info(kComponent, std::format("screen refresh {:.1f} Hz", hz));
+}
+
 void VideoView::itemChange(ItemChange change, const ItemChangeData& value)
 {
     if (change == ItemSceneChange) {
         disconnect(beforeRendering_);
         disconnect(frameSwapped_);
+        disconnect(screenChanged_);
+        disconnect(refreshChanged_);
         if (QQuickWindow* w = value.window) {
             // Direct: with the basic render loop these run on the GUI thread, inside the frame.
             beforeRendering_ = connect(w, &QQuickWindow::beforeRendering, this, &VideoView::onBeforeRendering,
                 Qt::DirectConnection);
             frameSwapped_ = connect(w, &QQuickWindow::frameSwapped, this, &VideoView::onFrameSwapped, Qt::DirectConnection);
-            if (s_engine && w->screen()) {
-                // VEYRA_REFRESH_HZ: tests in a headless compositor stand in for a faster display.
-                const char* forced = std::getenv("VEYRA_REFRESH_HZ");
-                const double hz = forced && std::atof(forced) > 1 ? std::atof(forced) : w->screen()->refreshRate();
-                s_engine->setRefreshRate(hz);
-                log::info(kComponent, std::format("screen refresh {:.1f} Hz", hz));
-            }
+            // The window can move to (or go fullscreen on) a screen with another refresh rate.
+            screenChanged_ = connect(w, &QWindow::screenChanged, this, [this, w] { updateRefreshRate(w); });
+            updateRefreshRate(w);
             wake();
         }
     }

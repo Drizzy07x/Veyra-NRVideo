@@ -114,6 +114,7 @@ struct RifeNet::Impl {
     gfx::ComputePass convs[VariantCount];
     // Register-blocked 3x3 convolutions: [stride 1/2][px 2/4][split 1/4/16].
     gfx::ComputePass conv3[2][2][3];
+    bool wideShared = true;   // 64 KiB of groupshared memory (the 4-pixel conv3 kernels)
     gfx::ComputePass eltwise, resize, grid;
     // Cooperative-matrix convolution (shaders/RifeNetConvCoop.hlsl) and its fp16 weight blocks.
     gfx::ComputePass coopConv;
@@ -168,9 +169,16 @@ struct RifeNet::Impl {
             "RifeNetDeconv2x", "RifeNetDeconv2xOct4"};
         for (int v = 0; v < VariantCount; ++v)
             if (!convs[v].create(*context, (dir / (std::string(convFiles[v]) + ".spv")).string(), error)) return false;
+        // The 4-pixel split kernels use 64 KiB of groupshared memory: RADV allows it, NVIDIA (48 KiB)
+        // and many Intel GPUs (32 KiB) do not, and creating them there would fail frame
+        // generation. Those devices use the 2-pixel kernels (32 KiB).
+        VkPhysicalDeviceProperties limits{};
+        vkGetPhysicalDeviceProperties(context->physicalDevice(), &limits);
+        wideShared = limits.limits.maxComputeSharedMemorySize >= 65536;
         for (int st = 0; st < 2; ++st)
             for (int px = 0; px < 2; ++px)
                 for (int sp = 0; sp < 3; ++sp) {
+                    if (px == 1 && !wideShared) continue;
                     const std::string name = std::format("RifeNetConv3s{}p{}{}.spv", st + 1, px ? 4 : 2, sp == 0 ? "" : sp == 1 ? "k4" : "k16");
                     if (!conv3[st][px][sp].create(*context, (dir / name).string(), error)) return false;
                 }
@@ -321,7 +329,8 @@ struct RifeNet::Impl {
             }
             // Kernel choice from the full batch, so a reuse run sums in the same order as a full one.
             const uint64_t batchGroups = uint64_t(s.out.dims[0]) * c.ocGroups;
-            const uint32_t px = forcedPx ? forcedPx : blockedPixels(s, pixels, batchGroups);
+            uint32_t px = forcedPx ? forcedPx : blockedPixels(s, pixels, batchGroups);
+            if (px == 4 && !wideShared) px = 2;
             if (s.op == StepOp::Conv && s.kernel == 3 && s.pad == 1 && (s.stride == 1 || s.stride == 2) && c.outChannels > 4 &&
                 (px == 2 || px == 4)) {
                 const uint64_t cells = uint64_t(c.outH) * ((c.outW + px - 1) / px);

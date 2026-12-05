@@ -146,6 +146,7 @@ bool VideoDecoder::open(const std::string& path, std::string& error)
         silentPeriods_ = 0;
         captureDown_ = false;
         reopenFailures_ = 0;
+        deviceErrors_ = 0;
         freshFrames_ = 120;   // the first stream: no signal yet is normal, not a stall
         streamColor_ = {};
         streamColor_.preserveSdrCodeValues = true; // like MediaFileSource for desktop SDR
@@ -225,6 +226,7 @@ bool VideoDecoder::open(const std::string& path, std::string& error)
     }
     packet_ = av_packet_alloc();
     timeBase_ = av_q2d(stream->time_base);
+    startOffset_ = !capture_ && format_->start_time != AV_NOPTS_VALUE ? double(format_->start_time) / AV_TIME_BASE : 0.0;
     streamColor_ = streamColor(stream->codecpar);
     const AVRational rate = av_guess_frame_rate(format_, stream, nullptr);
     info_.width = uint32_t(codec_->width);
@@ -362,6 +364,7 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
             out.ptsKnown = true;
             if (silentPeriods_ > 0) log::info(kComponent, "capture: frames again");
             silentPeriods_ = 0;
+            deviceErrors_ = 0;
             if (freshFrames_ < 120) ++freshFrames_;
             return Result::Frame;
         }
@@ -382,7 +385,14 @@ VideoDecoder::Result VideoDecoder::next(DecodedFrame& out)
         // silence, then every 6 s while nothing arrives; at once on a device error. A card that
         // hangs fails the restart (a UVC timeout), which the watchdog answers with a USB reset.
         if (deviceError || silentPeriods_ == 1 || silentPeriods_ % 3 == 0) {
-            log::info(kComponent, "capture: restarting the stream");
+            if (deviceError && ++deviceErrors_ > 3) {
+                // A stream that starts and then fails every read: restart it every 0.5 s,
+                // not ten times a second, and log it now and then.
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (deviceErrors_ % 20 == 0) log::warn(kComponent, std::format("capture: {} read errors in a row", deviceErrors_));
+            } else {
+                log::info(kComponent, "capture: restarting the stream");
+            }
             reopenCapture();
         }
         return Result::Error;
@@ -467,7 +477,7 @@ bool VideoDecoder::normalize(AVFrame* decoded, DecodedFrame& out)
     const int64_t ts = decoded->best_effort_timestamp;
     const double step = info_.fps > 0 ? 1.0 / info_.fps : 1.0 / 30.0;
     if (ts != AV_NOPTS_VALUE) {
-        out.ptsSeconds = double(ts) * timeBase_;
+        out.ptsSeconds = double(ts) * timeBase_ - startOffset_;
         out.ptsKnown = true;
     } else {
         out.ptsSeconds = havePts_ ? lastPts_ + step : 0;
@@ -520,7 +530,7 @@ bool VideoDecoder::normalize(AVFrame* decoded, DecodedFrame& out)
 bool VideoDecoder::seek(double seconds)
 {
     if (capture_ || !format_) return false;
-    const int64_t target = int64_t(seconds / timeBase_);
+    const int64_t target = int64_t((seconds + startOffset_) / timeBase_);
     const int r = av_seek_frame(format_, streamIndex_, target, AVSEEK_FLAG_BACKWARD);
     if (r < 0) {
         log::warn(kComponent, "seek: " + avError(r));

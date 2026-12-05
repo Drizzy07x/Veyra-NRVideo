@@ -36,7 +36,7 @@ const pw_stream_events kEvents = [] {
 
 // /dev/videoN -> the ALSA card number of a sound card on the same USB device, or -1; `id`
 // receives the card's ALSA id (/sys/class/sound/cardN/id, e.g. "Video").
-int soundCardOf(const std::string& spec, std::string& id)
+int soundCardOfUnchecked(const std::string& spec, std::string& id)
 {
     namespace fs = std::filesystem;
     std::string path = spec.substr(0, spec.find('?'));
@@ -58,6 +58,17 @@ int soundCardOf(const std::string& spec, std::string& id)
         }
     }
     return -1;
+}
+
+// The card's sysfs directories vanish while it drops off the bus, exactly when this runs: an
+// iterator step can throw then (only the iterators' construction takes the error_code).
+int soundCardOf(const std::string& spec, std::string& id)
+{
+    try {
+        return soundCardOfUnchecked(spec, id);
+    } catch (const std::filesystem::filesystem_error&) {
+        return -1;
+    }
 }
 
 // The node.name of the PipeWire audio source for ALSA card `card` (a registry round trip).
@@ -149,14 +160,35 @@ bool CaptureAudio::open(const std::string& videoDevice, AudioOutput& output, std
         return false;
     }
     wanted_ = true;
+    maintainStop_ = false;
+    maintainer_ = std::thread([this] { maintainLoop(); });
     return true;
 }
 
 void CaptureAudio::close()
 {
     wanted_ = false;
+    if (maintainer_.joinable()) {
+        {
+            std::lock_guard lock(maintainMutex_);
+            maintainStop_ = true;
+        }
+        maintainWake_.notify_all();
+        maintainer_.join();
+    }
     disconnect();
     output_ = nullptr;
+}
+
+void CaptureAudio::maintainLoop()
+{
+    std::unique_lock lock(maintainMutex_);
+    while (!maintainWake_.wait_for(lock, std::chrono::milliseconds(250), [this] { return maintainStop_; })) {
+        lock.unlock();
+        if (output_) output_->maintain();   // PipeWire restarted under the output stream
+        maintain();
+        lock.lock();
+    }
 }
 
 std::string CaptureAudio::description() const

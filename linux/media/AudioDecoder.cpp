@@ -57,6 +57,8 @@ void AudioDecoder::close()
     avcodec_free_context(&codec_);
     avformat_close_input(&format_);
     streamIndex_ = -1;
+    draining_ = false;   // the engine reuses this decoder for the next file
+    trimBefore_ = -1;
 }
 
 bool AudioDecoder::open(const std::string& path, std::string& error)
@@ -96,6 +98,7 @@ bool AudioDecoder::open(const std::string& path, std::string& error)
         return false;
     }
     timeBase_ = av_q2d(stream->time_base);
+    startOffset_ = format_->start_time != AV_NOPTS_VALUE ? double(format_->start_time) / AV_TIME_BASE : 0.0;
     rate_ = uint32_t(codec_->sample_rate);
     if (!setupResampler(codec_->ch_layout, codec_->sample_rate, codec_->sample_fmt)) {
         error = "swresample init";
@@ -108,14 +111,14 @@ bool AudioDecoder::open(const std::string& path, std::string& error)
     av_channel_layout_describe(&codec_->ch_layout, layout, sizeof(layout));
     description_ = std::format("{} {} Hz {} -> float stereo", decoder->name, rate_, layout);
     log::info(kComponent, description_);
-    nextPts_ = stream->start_time != AV_NOPTS_VALUE ? stream->start_time * timeBase_ : 0.0;
+    nextPts_ = stream->start_time != AV_NOPTS_VALUE ? stream->start_time * timeBase_ - startOffset_ : 0.0;
     return true;
 }
 
 bool AudioDecoder::seek(double seconds)
 {
     if (!format_) return false;
-    const int64_t target = int64_t(seconds * AV_TIME_BASE);
+    const int64_t target = int64_t((seconds + startOffset_) * AV_TIME_BASE);
     const int r = avformat_seek_file(format_, -1, INT64_MIN, target, target, 0);
     if (r < 0) {
         log::warn(kComponent, std::format("seek {:.2f}s: {}", seconds, averror(r)));
@@ -132,7 +135,7 @@ bool AudioDecoder::seek(double seconds)
 bool AudioDecoder::convert(AVFrame* frame, AudioChunk& out)
 {
     double pts = nextPts_;
-    if (frame->best_effort_timestamp != AV_NOPTS_VALUE) pts = frame->best_effort_timestamp * timeBase_;
+    if (frame->best_effort_timestamp != AV_NOPTS_VALUE) pts = frame->best_effort_timestamp * timeBase_ - startOffset_;
     // A stream may change layout or rate mid-file (broadcast 5.1 <-> stereo, HE-AAC): swresample
     // would read planes the frame does not have. Rebuild it for the frame (output stays rate_).
     if (!swr_ || frame->sample_rate != swrRate_ || frame->format != swrFormat_ ||

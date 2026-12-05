@@ -91,9 +91,14 @@ private:
     uint32_t latencyFrames_ = 0;
     bool wanted_ = false;             // opened by the owner (kept across failed reopens)
     std::chrono::steady_clock::time_point lastReopen_{};
+    // Reopens that ended in an error before the stream ran: the retry interval doubles with
+    // each (1 s up to 32 s), so a stream that fails for another reason (a format the graph
+    // refuses) does not rebuild itself every second forever. Reset once it streams.
+    uint32_t failedReopens_ = 0;
 
 public:
-    std::atomic<bool> lost_{false};   // set from PipeWire's thread (public for the C callback)
+    std::atomic<bool> lost_{false};      // set from PipeWire's thread (public for the C callback)
+    std::atomic<bool> streamed_{false};  // reached STREAMING since the last (re)open
 
 private:
     pw_thread_loop* loop_ = nullptr;

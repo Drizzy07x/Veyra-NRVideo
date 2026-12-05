@@ -186,6 +186,7 @@ private:
     double sourceMs_ = 0, sourceDev_ = 0;
     double gapMs_ = 0;                  // source picture interval, EWMA
     double lastShownClock_ = -1e18;     // mediaNow when the shown picture went up (cadence hold)
+    double lastShownTime_ = -1e18;      // that picture's own time
 
     // Async compute.
     static constexpr uint32_t kResults = 3;

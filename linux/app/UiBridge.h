@@ -34,6 +34,7 @@ class UiBridge : public QObject {
     Q_PROPERTY(double duration READ duration NOTIFY mediaChanged)
     Q_PROPERTY(double position READ position NOTIFY statusChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY statusChanged)
+    Q_PROPERTY(bool live READ live NOTIFY mediaChanged)
     Q_PROPERTY(double volume READ volume NOTIFY statusChanged)
     Q_PROPERTY(bool muted READ muted NOTIFY statusChanged)
     Q_PROPERTY(bool fullscreen READ fullscreen NOTIFY statusChanged)
@@ -68,6 +69,7 @@ public:
     double duration() const;
     double position() const;
     bool paused() const;
+    bool live() const;   // a capture source: no pause, no seeking
     double volume() const;
     bool muted() const;
     bool fullscreen() const;

@@ -85,6 +85,7 @@ private:
     SwsContext* sws_ = nullptr;
     int streamIndex_ = -1;
     double timeBase_ = 0;
+    double startOffset_ = 0;   // the container's start_time: media times count from it (MPEG-TS starts late)
     double lastPts_ = 0;
     bool havePts_ = false;
     bool draining_ = false;
@@ -97,6 +98,7 @@ private:
     uint32_t silentPeriods_ = 0;   // consecutive 2 s periods without a capture frame
     bool captureDown_ = false;     // the last reopen failed: retried twice a second
     uint32_t reopenFailures_ = 0;
+    uint32_t deviceErrors_ = 0;   // reads failing in a row (restarts back off after a few)
     uint32_t freshFrames_ = 120;   // frames since a restart (counted to 120: then settled)
     void reopenCapture();
 

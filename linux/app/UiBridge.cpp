@@ -183,6 +183,7 @@ void UiBridge::exportTo(const QUrl& url)
     e.effects = player_.effects();
     e.fgMultiplier = player_.frameGeneration();
     e.fgScale = player_.frameGenerationScale() > 0 ? player_.frameGenerationScale() : 1.0f;
+    e.fgEdgeRepair = loadFgSettings().edgeRepair;
     exportCancel_ = false;
     e.cancel = &exportCancel_;
     // Progress arrives on the export thread; hop to the GUI thread.
@@ -286,15 +287,20 @@ void UiBridge::updateInhibit()
     // is a blocking D-Bus round trip on the GUI thread).
     const auto now = std::chrono::steady_clock::now();
     if (want && now < inhibitRetry_) return;
-    inhibitRetry_ = now + std::chrono::seconds(30);
     QDBusInterface saver(QStringLiteral("org.freedesktop.ScreenSaver"), QStringLiteral("/org/freedesktop/ScreenSaver"),
         QStringLiteral("org.freedesktop.ScreenSaver"));
-    if (!saver.isValid()) return;
+    if (!saver.isValid()) {
+        if (want) inhibitRetry_ = now + std::chrono::seconds(30);
+        else inhibitCookie_ = 0;   // the service went away: its inhibition went with it
+        return;
+    }
     if (want) {
         const QDBusReply<uint> reply = saver.call(QStringLiteral("Inhibit"), QStringLiteral("Veyra"), QStringLiteral("Playing video"));
         if (reply.isValid() && reply.value()) {
             inhibitCookie_ = reply.value();
             log::info(kComponent, "screen saver inhibited while playing");
+        } else {
+            inhibitRetry_ = now + std::chrono::seconds(30);   // refused: not again at every tick
         }
     } else {
         saver.call(QStringLiteral("UnInhibit"), inhibitCookie_);
@@ -303,6 +309,8 @@ void UiBridge::updateInhibit()
 }
 
 bool UiBridge::paused() const { return player_.paused(); }
+
+bool UiBridge::live() const { return player_.isLive(); }
 double UiBridge::volume() const { return player_.volume(); }
 bool UiBridge::muted() const { return player_.muted(); }
 bool UiBridge::fullscreen() const { return window_ && window_->visibility() == QWindow::FullScreen; }

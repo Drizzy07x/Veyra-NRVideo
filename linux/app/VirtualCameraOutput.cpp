@@ -120,6 +120,7 @@ bool VirtualCameraOutput::start(const VirtualCameraOptions& options, std::string
         haveLatest_ = false;
     }
     readback_.reset();
+    outW_ = 0;
     armed_ = true;
     thread_ = std::thread([this] { writer(); });
     log::info(kComponent, "on: " + status_.device);
@@ -166,7 +167,8 @@ void VirtualCameraOutput::record(const gfx::CommandFrame& frame, gfx::Image& dis
     if (!armed_ || !ready_ || !display.width || !display.height) return;
     const uint32_t h = std::max<uint32_t>(2, options_.height & ~1u);
     const double aspect = double(display.width) / display.height;
-    const uint32_t w = std::clamp<uint32_t>(uint32_t(std::lround(h * aspect / 2.0)) * 2u, 2u, 7680u);
+    if (!outW_) outW_ = std::clamp<uint32_t>(uint32_t(std::lround(h * aspect / 2.0)) * 2u, 2u, 7680u);
+    const uint32_t w = outW_;
     if (!readback_.record(frame, display, w, h, sink_)) fail("virtual camera conversion failed");
 }
 

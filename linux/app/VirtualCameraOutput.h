@@ -85,6 +85,9 @@ private:
     std::vector<uint8_t> writing_;
     int fd_ = -1;
     uint32_t fdW_ = 0, fdH_ = 0;
+    // Output width chosen from the display's aspect on the first frame and kept: a streaming
+    // v4l2loopback device keeps its format, so a window resize (width +-2) must not change it.
+    uint32_t outW_ = 0;
     VirtualCameraStatus status_;
 };
 

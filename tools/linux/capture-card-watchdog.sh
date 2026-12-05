@@ -49,14 +49,22 @@ reset_controller() {
     logger -t capture-card-watchdog "capture card $CARD not answering ($1); resetting controller $controller ($driver)"
     echo "$controller" > "/sys/bus/pci/drivers/$driver/unbind"
     sleep 3
-    echo "$controller" > "/sys/bus/pci/drivers/$driver/bind"
+    # Every device on the controller stays dead until it is bound again: retry, and say so if
+    # it never comes back.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        echo "$controller" > "/sys/bus/pci/drivers/$driver/bind" 2>/dev/null
+        [ -e "/sys/bus/pci/drivers/$driver/$controller" ] && return
+        sleep 2
+    done
+    logger -t capture-card-watchdog "controller $controller did not bind again to $driver; rebind it by hand or reboot"
 }
 
 find_controller || logger -t capture-card-watchdog "capture card $CARD not present yet"
 journalctl -k -f -n 0 -o cat | while read -r line; do
     port=$(cat "$STATE/port" 2>/dev/null || echo none)
     case "$line" in
-        *uvcvideo*"$port":*"-110"*|*"usb $port: device descriptor read"*"error -110"*|*"usb $port: Device not responding"*)
+        *"uvcvideo $port:"*"-110"*|*"usb $port: device descriptor read"*"error -110"*|*"usb $port: Device not responding"*)
             reset_controller "$line" ;;
         *"New USB device found, idVendor=$VENDOR, idProduct=$PRODUCT"*)
             sleep 1; find_controller ;;
