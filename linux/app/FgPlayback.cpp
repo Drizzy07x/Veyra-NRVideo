@@ -100,13 +100,9 @@ double FgPlayback::averageBudgetMs() const
 double FgPlayback::jobCost(const Job& job, size_t fromStep) const
 {
     const auto& steps = const_cast<fg::FrameInterpolator&>(interpolator_).network().plan().steps;
-    const fg::EncoderReuse reuse = job.started ? fg::EncoderReuse::None : interpolator_.predictReuse(job.earlier, job.later);
+    const fg::EncoderReuse reuse = job.started ? job.reuse : interpolator_.predictReuse(job.earlier, job.later);
     double total = 0;
-    for (size_t i = fromStep; i < steps.size(); ++i) {
-        double c = stepCost(i);
-        if (steps[i].encoder) c *= reuse == fg::EncoderReuse::Same ? 0.0 : reuse == fg::EncoderReuse::Shift ? 0.5 : 1.0;
-        total += c;
-    }
+    for (size_t i = fromStep; i < steps.size(); ++i) total += stepCost(i, reuse);
     return total;
 }
 
@@ -267,6 +263,15 @@ double FgPlayback::pictureWallMs() const
 }
 
 double FgPlayback::stepCost(size_t step) const { return (step < stepMs_.size() ? stepMs_[step] : 0.3) * factor_; }
+
+double FgPlayback::stepCost(size_t step, fg::EncoderReuse reuse) const
+{
+    const auto& steps = const_cast<fg::FrameInterpolator&>(interpolator_).network().plan().steps;
+    double c = stepCost(step);
+    if (step < steps.size() && steps[step].encoder)
+        c *= reuse == fg::EncoderReuse::Same ? 0.0 : reuse == fg::EncoderReuse::Shift ? 0.5 : 1.0;
+    return c;
+}
 
 void FgPlayback::setRefresh(double hz, double reserveMs)
 {
@@ -505,6 +510,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
                 }
                 rejectStreak_ = 0;
             }
+            job.reuse = interpolator_.predictReuse(job.earlier, job.later);
             if (!interpolator_.beginGenerate(frame, job.earlier, job.later, job.t)) return false;
             job.started = true;
             job.step = 0;
@@ -522,7 +528,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
             // step longer than the budget would otherwise never run), then as many as fit.
             size_t end = job.step;
             while (end < count) {
-                const double cost = stepCost(end);
+                const double cost = stepCost(end, job.reuse);
                 if (spent + cost > budgetMs_ && (network > 0 || spent >= 0.5 * budgetMs_)) break;
                 spent += cost;
                 network += cost;
@@ -539,7 +545,7 @@ bool FgPlayback::work(const gfx::CommandFrame& frame, double mediaNow, double de
             if (timed) {
                 vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, chunkQueries_, q * 2 + 1);
                 double estimate = 0;
-                for (size_t i = job.step; i < end; ++i) estimate += stepCost(i) / factor_;
+                for (size_t i = job.step; i < end; ++i) estimate += stepCost(i, job.reuse) / factor_;
                 chunkEstimate_[q] = estimate;
                 chunkPending_[q] = true;
                 nextChunk_ = (q + 1) % kChunkSlots;
