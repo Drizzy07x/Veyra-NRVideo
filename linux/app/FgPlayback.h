@@ -123,6 +123,7 @@ private:
         uint64_t entry = 0;
         size_t step = 0;
         bool started = false;
+        fg::EncoderReuse reuse = fg::EncoderReuse::None;   // chosen when it started
         // async
         bool submitted = false;
         uint64_t value = 0;     // async timeline value of its submission
@@ -134,6 +135,8 @@ private:
     int takeImage();
     void releaseImage(int index);
     double stepCost(size_t step) const;
+    // A step's cost when the encoder output is reused (Shift: one picture encoded, Same: none).
+    double stepCost(size_t step, fg::EncoderReuse reuse) const;
     double jobCost(const Job& job, size_t fromStep) const;
     void readChunkTimes();
     void readSourceTimes();
