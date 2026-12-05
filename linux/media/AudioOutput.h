@@ -9,6 +9,7 @@
 // and the stream's resampler backlog. clock() interpolates from that point
 // with the monotonic clock, so the video can follow the audio (master clock).
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -47,6 +48,9 @@ public:
     bool open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames = 0);
     void close();
     bool isOpen() const { return stream_ != nullptr; }
+    // Reopens the stream after PipeWire went away (the daemon restarted, e.g. when a capture card
+    // vanished under it), at most once a second. Call from the thread that writes or pushes.
+    void maintain();
 
     // Blocks while the queue is full. Returns false when `generation` is no
     // longer current (a flush happened) or the output is closing.
@@ -79,6 +83,19 @@ private:
         double pts = 0;
     };
 
+    bool openLocked(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames);
+    void closeLocked();
+
+    std::mutex lifeMutex_;            // open/close/reopen against setPaused
+    std::string mediaName_;
+    uint32_t latencyFrames_ = 0;
+    bool wanted_ = false;             // opened by the owner (kept across failed reopens)
+    std::chrono::steady_clock::time_point lastReopen_{};
+
+public:
+    std::atomic<bool> lost_{false};   // set from PipeWire's thread (public for the C callback)
+
+private:
     pw_thread_loop* loop_ = nullptr;
     pw_stream* stream_ = nullptr;
     void* listener_ = nullptr; // spa_hook storage
