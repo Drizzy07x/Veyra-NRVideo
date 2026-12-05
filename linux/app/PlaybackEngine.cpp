@@ -180,6 +180,12 @@ std::string PlaybackEngine::mediaDescription() const
 void PlaybackEngine::setPaused(bool paused)
 {
     if (paused == paused_ || options_.path.empty()) return;
+    if (paused && live()) {
+        // A live source cannot pause: the sound stopped, frame generation stalled and the display
+        // delay ran up to its 100 ms limit (Space pressed by accident while playing).
+        log::info(kComponent, "pause ignored for a live source");
+        return;
+    }
     paused_ = paused;
     if (audioActive_ || captureAudio_.isOpen()) audioOut_.setPaused(paused_);
     if (!paused_) clockStarted_ = false; // PauseResume: re-anchor the clock
