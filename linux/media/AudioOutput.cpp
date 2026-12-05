@@ -17,10 +17,18 @@ constexpr const char* kComponent = "audio-out";
 
 void onProcess(void* data) { static_cast<AudioOutput*>(data)->process(); }
 
-void onStateChanged(void*, pw_stream_state, pw_stream_state state, const char* error)
+void onStateChanged(void* data, pw_stream_state old, pw_stream_state state, const char* error)
 {
-    if (state == PW_STREAM_STATE_ERROR) log::error(kComponent, std::string("stream error: ") + (error ? error : "?"));
-    else log::trace(kComponent, std::string("stream state ") + pw_stream_state_as_string(state));
+    auto* self = static_cast<AudioOutput*>(data);
+    if (state == PW_STREAM_STATE_ERROR) {
+        log::error(kComponent, std::string("stream error: ") + (error ? error : "?"));
+        self->lost_ = true;
+    } else {
+        log::trace(kComponent, std::string("stream state ") + pw_stream_state_as_string(state));
+        // Dropped by the graph after it was running (the daemon went away).
+        if (state == PW_STREAM_STATE_UNCONNECTED && (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING))
+            self->lost_ = true;
+    }
 }
 
 const pw_stream_events kEvents = [] {
@@ -38,7 +46,52 @@ AudioOutput::~AudioOutput() { close(); }
 
 bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames)
 {
-    close();
+    std::lock_guard life(lifeMutex_);
+    wanted_ = openLocked(rate, channels, mediaName, error, latencyFrames);
+    return wanted_;
+}
+
+void AudioOutput::close()
+{
+    std::lock_guard life(lifeMutex_);
+    wanted_ = false;
+    closeLocked();
+}
+
+void AudioOutput::maintain()
+{
+    if (!lost_) return;
+    std::lock_guard life(lifeMutex_);
+    if (!wanted_ || !lost_) return;
+    const auto now = Clock::now();
+    if (now - lastReopen_ < std::chrono::seconds(1)) return;
+    lastReopen_ = now;
+    log::warn(kComponent, "PipeWire stream lost; reopening");
+    std::string error;
+    const std::string name = mediaName_;
+    if (!openLocked(rate_, channels_, name, error, latencyFrames_)) {
+        log::warn(kComponent, "reopen failed: " + error);
+        lost_ = true;   // retried a second later
+        return;
+    }
+    bool paused;
+    {
+        std::lock_guard lock(mutex_);
+        paused = paused_;
+    }
+    if (paused) {
+        pw_thread_loop_lock(loop_);
+        pw_stream_set_active(stream_, false);
+        pw_thread_loop_unlock(loop_);
+    }
+}
+
+bool AudioOutput::openLocked(uint32_t rate, uint32_t channels, const std::string& mediaName, std::string& error, uint32_t latencyFrames)
+{
+    closeLocked();
+    lost_ = false;
+    mediaName_ = mediaName;
+    latencyFrames_ = latencyFrames;
     std::call_once(gInit, [] { pw_init(nullptr, nullptr); });
     rate_ = rate;
     channels_ = channels;
@@ -56,7 +109,7 @@ bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& medi
     stream_ = pw_stream_new_simple(pw_thread_loop_get_loop(loop_), "Veyra playback", props, &kEvents, this);
     if (!stream_) {
         error = "pw_stream_new_simple failed (is PipeWire running?)";
-        close();
+        closeLocked();
         return false;
     }
     uint8_t buffer[1024];
@@ -74,19 +127,19 @@ bool AudioOutput::open(uint32_t rate, uint32_t channels, const std::string& medi
         pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS), params, 1);
     if (r < 0) {
         error = std::format("pw_stream_connect: {}", spa_strerror(r));
-        close();
+        closeLocked();
         return false;
     }
     if (pw_thread_loop_start(loop_) < 0) {
         error = "pw_thread_loop_start failed";
-        close();
+        closeLocked();
         return false;
     }
     log::info(kComponent, std::format("PipeWire stream {} Hz x{} float, queue {:.0f} ms", rate, channels, kQueueSeconds * 1000));
     return true;
 }
 
-void AudioOutput::close()
+void AudioOutput::closeLocked()
 {
     {
         std::lock_guard lock(mutex_);
@@ -111,7 +164,11 @@ bool AudioOutput::write(std::vector<float> samples, double pts, uint64_t generat
     const size_t frames = samples.size() / channels_;
     const size_t capacity = size_t(kQueueSeconds * rate_);
     std::unique_lock lock(mutex_);
-    space_.wait(lock, [&] { return closing_ || generation != generation_ || queuedFrames_ + frames <= capacity || blocks_.empty(); });
+    // A lost stream never drains: give up the chunk so the writer can call maintain().
+    while (!space_.wait_for(lock, std::chrono::milliseconds(250),
+        [&] { return closing_ || generation != generation_ || queuedFrames_ + frames <= capacity || blocks_.empty(); })) {
+        if (lost_) return false;
+    }
     if (closing_ || generation != generation_) return false;
     queuedFrames_ += frames;
     blocks_.push_back({std::move(samples), 0, pts});
@@ -180,6 +237,7 @@ void AudioOutput::setPaused(bool paused)
         paused_ = paused;
         clockValid_ = false; // re-established by the first callback after resume
     }
+    std::lock_guard life(lifeMutex_);
     if (loop_ && stream_) {
         pw_thread_loop_lock(loop_);
         pw_stream_set_active(stream_, !paused);

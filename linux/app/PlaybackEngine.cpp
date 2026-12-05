@@ -128,6 +128,7 @@ void PlaybackEngine::audioLoop()
             audioDecoder_.seek(*seek);
             continue;
         }
+        audioOut_.maintain();   // PipeWire restarted under us
         media::AudioChunk chunk;
         const auto r = audioDecoder_.next(chunk);
         if (r == media::AudioDecoder::Result::Chunk) {
@@ -261,6 +262,7 @@ void PlaybackEngine::decodeLoop()
             markDiscontinuity = false;
             continue;
         }
+        if (captureAudio_.isOpen()) audioOut_.maintain();   // PipeWire restarted under us
         captureAudio_.maintain();   // the card's sound reconnects after a reset or re-plug
         media::DecodedFrame frame;
         const auto r = decoder_.next(frame);
